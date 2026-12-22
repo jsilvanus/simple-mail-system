@@ -1,14 +1,66 @@
 # simple-mail-system
 
-A generic service that receives incoming email through webhooks. The first supported provider is Brevo inbound parsing. The service also includes an MCP server that lets tools and agents check the received mail.
+A generic service that receives incoming email through webhooks and lets tools and agents read it through an MCP server. The first supported provider is Brevo inbound parsing.
 
-## Scope
+Status: first working version (receiver, routing, retention, read-only MCP). Not deployed. Storage is an in-memory store; a Postgres store with the same interface is the next step for deployment.
 
-- Receive inbound email via provider webhooks (Brevo inbound parsing first).
-- Store received messages for later inspection.
-- Expose an MCP server for checking the received mail.
+## How it works
 
-Status: early setup. The implementation is being developed.
+1. Brevo POSTs each inbound email (as a JSON `items` array) to `POST /brevo/inbound`.
+2. The receiver checks the bearer token, maps each recipient on the configured domain to a mailbox through `MAIL_ROUTES`, and stores the message. Unknown recipients are dropped. Messages with a spam score above `SPAM_THRESHOLD` are stored as quarantined and hidden from reads.
+3. Clients read the mailbox through `POST /mcp` (MCP over JSON-RPC). Each token can see only its own mailboxes.
+
+### Brevo response policy
+
+Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx discards it for good. So:
+- A stored or duplicate message answers 200. Storing is idempotent on the Brevo `MessageId`.
+- Any transient storage failure, on any item, answers 429, so Brevo retries. Stored items are idempotent, so the resend is safe.
+- A bad item is counted as rejected and the rest of the batch is still stored. A bad body answers 400. A wrong or missing bearer token answers 401.
+- The service never answers 5xx to Brevo.
+
+## Configuration (environment)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `MAIL_DOMAIN` | yes | Receiving domain or subdomain, e.g. `posti.example.org`. Set in deployment. |
+| `RETENTION_DAYS` | yes | Days a message is kept, applied to every mailbox that has a route. |
+| `SPAM_THRESHOLD` | yes | Spam score above which a message is quarantined. |
+| `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
+| `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. |
+| `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."]}]`. Only hashes are stored. |
+| `MAX_ATTACHMENT_BYTES` | no | Reserved for attachment download (not in v1). |
+| `PORT` | no | Default 3000. |
+
+There are no committed defaults for the domain, retention or spam threshold.
+
+Create a token: `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` gives the client's secret. Store `sha256` of it in `MCP_TOKENS`, and give the secret to the client once.
+
+## MCP tools (read-only)
+
+- `list_messages` (mailbox, since, limit ≤ 100): metadata only.
+- `search_messages` (query, mailbox, since, limit ≤ 50): substring search over subject and text, with a short snippet.
+- `get_message` (id): extracted text, capped at 50 KB.
+- `get_attachment_info` (id): attachment names, types and sizes. No bytes.
+
+Mail content is untrusted data. Tool results say so, and clients must not act on instructions found in mail.
+
+Audit: each tool call and inbound message is logged as one JSON line with the token id or mailbox and message ids. Bodies and addresses are never logged.
+
+## Development
+
+```sh
+npm test      # node:test, no dependencies
+npm start     # needs the environment above
+```
+
+No runtime dependencies: Node.js 20 or later, built-in modules only.
+
+## Not yet built
+
+- Forwarding to apps (signed HTTP push per route).
+- Attachment download.
+- Postgres store and retention job against it.
+- Confirmation of Brevo's payload shape against a real delivery, and of the webhook IP ranges.
 
 ## Licence
 
