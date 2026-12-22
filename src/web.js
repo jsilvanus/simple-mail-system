@@ -301,8 +301,8 @@ export async function handleWeb(req, res, url, ctx) {
 <p class="muted">${esc(a.forwardUrl || t(lang, 'appNoForward'))}</p>
 <form method="post" action="${at('/apps/forward')}">${slugField}<label>${esc(t(lang, 'appForwardUrl'))} <input name="forwardUrl" type="url" value="${esc(a.forwardUrl)}"></label> <label>${esc(t(lang, 'appForwardSecret'))} <input name="forwardSecret" type="password" autocomplete="new-password"></label> <button type="submit">${esc(t(lang, 'appSave'))}</button></form>
 <form method="post" action="${at('/apps/key')}" class="inline">${slugField}<label>${esc(t(lang, 'appKeyLabel'))} <input name="label" maxlength="60"></label> <button type="submit">${esc(t(lang, 'appNewKey'))}</button></form>
-${clientsBox}
 <ul>${keys.map((k) => `<li>${esc(k.label)} <span class="muted">${esc(k.createdAt.slice(0, 16).replace('T', ' '))}${k.revokedAt ? ` · ${esc(t(lang, 'appRevoked'))}` : ` <form method="post" action="${at('/apps/key/revoke')}" class="inline">${slugField}<input type="hidden" name="id" value="${esc(k.id)}"><button type="submit">${esc(t(lang, 'appRevoke'))}</button></form>`}</span></li>`).join('') || `<li class="muted">${esc(t(lang, 'appNoKeys'))}</li>`}</ul>
+${clientsBox}
 </section>`);
     }
     const noticeHtml = notice && appNotices.includes(notice) ? `<p class="notice" role="status">${esc(t(lang, notice))}</p>` : '';

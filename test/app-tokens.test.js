@@ -295,7 +295,10 @@ async function webSetup({ appTokens = true } = {}) {
 test('admin page: link a client, see it, unlink it; the notices say nothing about other apps', async () => {
   const w = await webSetup();
   try {
-    assert.match(await w.page(w.admin), /Kirjautumispalvelun asiakastunnukset/);
+    const before = await w.page(w.admin);
+    const keyListAt = before.indexOf('<ul>', before.indexOf('action="/apps/key"'));
+    assert.ok(keyListAt !== -1 && keyListAt < before.indexOf('Kirjautumispalvelun asiakastunnukset'), 'the key list comes before the client ID heading');
+    assert.match(before, /Kirjautumispalvelun asiakastunnukset/);
     const linked = await w.form(w.admin, '/apps/client', 'slug=mailer&clientId=svc-new');
     assert.equal(linked.status, 302);
     assert.equal(await w.notice(linked), 'appClientLinked');
