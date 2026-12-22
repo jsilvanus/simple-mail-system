@@ -23,6 +23,23 @@ CREATE TABLE IF NOT EXISTS mail_messages (
   UNIQUE (mailbox, provider_id)
 );
 CREATE INDEX IF NOT EXISTS mail_messages_mailbox_received ON mail_messages (mailbox, received_at DESC);
+ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS channel text;
+CREATE INDEX IF NOT EXISTS mail_messages_mailbox_channel ON mail_messages (mailbox, channel, received_at DESC);
+CREATE TABLE IF NOT EXISTS slugs (
+  slug        text PRIMARY KEY,
+  owner_sub   text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  released_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS slugs_one_active_per_owner ON slugs (owner_sub) WHERE released_at IS NULL;
+CREATE TABLE IF NOT EXISTS channels (
+  slug       text NOT NULL,
+  channel    text NOT NULL,
+  muted      boolean NOT NULL DEFAULT false,
+  blocked    boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (slug, channel)
+);
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   endpoint   text PRIMARY KEY,
   p256dh     text NOT NULL,
@@ -34,7 +51,7 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 `;
 
 const COLUMNS = `id, mailbox, provider_id, from_addr, recipients, subject, text_body, markdown_body,
-  spam_score, quarantined, received_at, sent_at, attachments`;
+  spam_score, quarantined, received_at, sent_at, attachments, channel`;
 
 export class PgStore {
   /** @param {{ connectionString: string, max?: number }} opts */
@@ -51,11 +68,12 @@ export class PgStore {
     try {
       const r = await this.pool.query(
         `INSERT INTO mail_messages (${COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (mailbox, provider_id) DO NOTHING
          RETURNING id`,
         [msg.id, msg.mailbox, msg.providerId, msg.from, msg.recipients, msg.subject, msg.text,
-          msg.markdown, msg.spamScore, msg.quarantined, msg.receivedAt, msg.sentAt, JSON.stringify(msg.attachments)],
+          msg.markdown, msg.spamScore, msg.quarantined, msg.receivedAt, msg.sentAt, JSON.stringify(msg.attachments),
+          msg.channel ?? null],
       );
       return r.rowCount === 1 ? 'stored' : 'duplicate';
     } catch (err) {
@@ -63,31 +81,33 @@ export class PgStore {
     }
   }
 
-  async list({ mailboxes, mailbox, since, limit }) {
+  async list({ mailboxes, mailbox, channel, since, limit }) {
     const r = await this.query(
       `SELECT ${COLUMNS} FROM mail_messages
        WHERE mailbox = ANY($1::text[])
          AND ($2::text IS NULL OR mailbox = $2)
+         AND ($5::text IS NULL OR channel IS NOT DISTINCT FROM NULLIF($5::text, ''))
          AND NOT quarantined
          AND ($3::timestamptz IS NULL OR received_at >= $3)
        ORDER BY received_at DESC
        LIMIT $4`,
-      [mailboxes, mailbox ?? null, since ?? null, limit],
+      [mailboxes, mailbox ?? null, since ?? null, limit, channel ?? null],
     );
     return r.map(rowToMessage);
   }
 
-  async search({ query, mailboxes, mailbox, since, limit }) {
+  async search({ query, mailboxes, mailbox, channel, since, limit }) {
     const r = await this.query(
       `SELECT ${COLUMNS} FROM mail_messages
        WHERE mailbox = ANY($1::text[])
          AND ($2::text IS NULL OR mailbox = $2)
+         AND ($6::text IS NULL OR channel IS NOT DISTINCT FROM NULLIF($6::text, ''))
          AND NOT quarantined
          AND ($3::timestamptz IS NULL OR received_at >= $3)
          AND strpos(lower(subject || E'\\n' || coalesce(nullif(text_body, ''), markdown_body)), lower($4)) > 0
        ORDER BY received_at DESC
        LIMIT $5`,
-      [mailboxes, mailbox ?? null, since ?? null, query, limit],
+      [mailboxes, mailbox ?? null, since ?? null, query, limit, channel ?? null],
     );
     return r.map(rowToMessage);
   }
@@ -141,6 +161,71 @@ export class PgStore {
     return rows.map((r) => ({ endpoint: r.endpoint, p256dh: r.p256dh, auth: r.auth, userSub: r.user_sub, mailboxes: r.mailboxes }));
   }
 
+  // --- addresses ---------------------------------------------------------------
+
+  async slugOwner(slug) {
+    const rows = await this.query(`SELECT owner_sub FROM slugs WHERE slug = $1 AND released_at IS NULL`, [slug]);
+    return rows.length ? rows[0].owner_sub : null;
+  }
+
+  async slugsOwnedBy(sub) {
+    const rows = await this.query(`SELECT slug FROM slugs WHERE owner_sub = $1 AND released_at IS NULL ORDER BY slug`, [sub]);
+    return rows.map((r) => r.slug);
+  }
+
+  /** @returns {Promise<'ok'|'taken'|'has-slug'>} */
+  async reserveSlug(slug, sub) {
+    if ((await this.query(`SELECT 1 FROM slugs WHERE slug = $1`, [slug])).length) return 'taken';
+    if ((await this.query(`SELECT 1 FROM slugs WHERE owner_sub = $1 AND released_at IS NULL`, [sub])).length) return 'has-slug';
+    try {
+      const r = await this.pool.query(`INSERT INTO slugs (slug, owner_sub) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [slug, sub]);
+      return r.rowCount === 1 ? 'ok' : 'taken';
+    } catch (err) {
+      throw new TransientError(`reserve failed: ${err?.code ?? err?.name ?? 'error'}`);
+    }
+  }
+
+  /** @returns {Promise<boolean>} */
+  async releaseSlug(slug, sub) {
+    const rows = await this.query(
+      `UPDATE slugs SET released_at = now() WHERE slug = $1 AND owner_sub = $2 AND released_at IS NULL RETURNING slug`,
+      [slug, sub],
+    );
+    return rows.length === 1;
+  }
+
+  /** @returns {Promise<{status: 'ok'|'blocked'|'full', muted: boolean}>} */
+  async admitChannel(slug, channel, { max }) {
+    const flags = (rows) => ({ status: rows[0].blocked ? 'blocked' : 'ok', muted: rows[0].muted });
+    const existing = await this.query(`SELECT muted, blocked FROM channels WHERE slug = $1 AND channel = $2`, [slug, channel]);
+    if (existing.length) return flags(existing);
+    const created = await this.query(
+      `INSERT INTO channels (slug, channel)
+       SELECT $1, $2 WHERE (SELECT count(*) FROM channels WHERE slug = $1) < $3
+       ON CONFLICT DO NOTHING RETURNING muted, blocked`,
+      [slug, channel, max],
+    );
+    if (created.length) return flags(created);
+    const again = await this.query(`SELECT muted, blocked FROM channels WHERE slug = $1 AND channel = $2`, [slug, channel]);
+    return again.length ? flags(again) : { status: 'full', muted: false };
+  }
+
+  /** @returns {Promise<{channel: string, muted: boolean, blocked: boolean}[]>} */
+  async channelsFor(slug) {
+    const rows = await this.query(`SELECT channel, muted, blocked FROM channels WHERE slug = $1 ORDER BY channel`, [slug]);
+    return rows;
+  }
+
+  /** @returns {Promise<boolean>} */
+  async setChannelFlags(slug, channel, flags) {
+    const rows = await this.query(
+      `UPDATE channels SET muted = COALESCE($3, muted), blocked = COALESCE($4, blocked)
+       WHERE slug = $1 AND channel = $2 RETURNING channel`,
+      [slug, channel, flags.muted ?? null, flags.blocked ?? null],
+    );
+    return rows.length === 1;
+  }
+
   async close() {
     await this.pool.end();
   }
@@ -171,5 +256,6 @@ export function rowToMessage(row) {
     receivedAt: new Date(row.received_at).toISOString(),
     sentAt: row.sent_at,
     attachments: row.attachments,
+    channel: row.channel ?? null,
   };
 }

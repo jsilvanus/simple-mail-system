@@ -80,3 +80,33 @@ test('pg: first start on an empty database creates the schema, and a second star
     await store.ensureSchema();
   }
 });
+
+test('pg: slugs are first come, released slugs are never reused, channels filter and admit', { skip }, async () => {
+  const s = new PgStore({ connectionString: url, max: 2 });
+  try {
+    await s.pool.query('DELETE FROM channels; DELETE FROM slugs;');
+    assert.equal(await s.reserveSlug('kotiyhteys', 'u1'), 'ok');
+    assert.equal(await s.reserveSlug('kotiyhteys', 'u2'), 'taken');
+    assert.equal(await s.reserveSlug('toinen', 'u1'), 'has-slug');
+    assert.equal(await s.slugOwner('kotiyhteys'), 'u1');
+    assert.equal(await s.admitChannel('kotiyhteys', 'a', { max: 1 }).then((r) => r.status), 'ok');
+    assert.equal((await s.admitChannel('kotiyhteys', 'b', { max: 1 })).status, 'full');
+    assert.equal(await s.setChannelFlags('kotiyhteys', 'a', { blocked: true }), true);
+    assert.equal((await s.admitChannel('kotiyhteys', 'a', { max: 1 })).status, 'blocked');
+    assert.equal(await s.releaseSlug('kotiyhteys', 'u1'), true);
+    assert.equal(await s.slugOwner('kotiyhteys'), null);
+    assert.equal(await s.reserveSlug('kotiyhteys', 'u2'), 'taken');
+
+    await s.pool.query('DELETE FROM mail_messages');
+    const base = msg({ mailbox: 'kotiyhteys' });
+    await s.insert({ ...base, channel: 'a' });
+    await s.insert({ ...base, id: randomUUID(), providerId: randomUUID(), channel: null });
+    assert.equal((await s.list({ mailboxes: ['kotiyhteys'], mailbox: 'kotiyhteys', channel: 'a', limit: 10 })).length, 1);
+    assert.equal((await s.list({ mailboxes: ['kotiyhteys'], mailbox: 'kotiyhteys', channel: '', limit: 10 })).length, 1);
+    assert.equal((await s.list({ mailboxes: ['kotiyhteys'], mailbox: 'kotiyhteys', limit: 10 })).length, 2);
+    assert.equal((await s.search({ query: 'moi', mailboxes: ['kotiyhteys'], mailbox: 'kotiyhteys', channel: 'a', limit: 10 })).length, 1);
+  } finally {
+    await s.pool.query('DELETE FROM channels; DELETE FROM slugs;').catch(() => {});
+    await s.close();
+  }
+});

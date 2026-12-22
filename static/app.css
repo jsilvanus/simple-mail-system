@@ -22,3 +22,13 @@ dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 pre.body { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; margin: 0; }
 [hidden] { display: none !important; }
+
+/* Addresses and channels */
+.address, .channels { margin: 1.25rem 0; }
+.address h2, .channels h2 { font-size: 1rem; margin: 0 0 .4rem; }
+.chip { display: inline-block; margin: 0 .35rem .4rem 0; padding: .2rem .7rem; border: 1px solid #c9d2de; border-radius: 999px; text-decoration: none; }
+.chip.active { background: #2b5ea7; border-color: #2b5ea7; color: #fff; }
+.channels form { margin-top: .5rem; }
+.inline { display: inline; }
+.error { color: #a12a2a; }
+.address input[type="text"] { font: inherit; padding: .4rem .6rem; border: 1px solid #c9d2de; border-radius: 6px; min-width: 14rem; }
