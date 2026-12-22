@@ -12,6 +12,24 @@ export class MemoryStore {
     this.messages = new Map();
     /** @type {Map<string, string>} "mailbox\nproviderId" -> message id */
     this.index = new Map();
+    /** @type {Map<string, object>} endpoint -> subscription */
+    this.subs = new Map();
+  }
+
+  /** @param {{ endpoint: string, p256dh: string, auth: string, userSub: string, mailboxes: string[] }} s */
+  async saveSubscription(s) {
+    this.subs.set(s.endpoint, { ...s });
+  }
+
+  /** Removes one subscription. With userSub given, only that person's own subscription. */
+  async deleteSubscription(endpoint, userSub = null) {
+    const s = this.subs.get(endpoint);
+    if (s && (userSub === null || s.userSub === userSub)) this.subs.delete(endpoint);
+  }
+
+  /** @returns {Promise<object[]>} subscriptions of people who may read this mailbox */
+  async subscriptionsFor(mailbox) {
+    return [...this.subs.values()].filter((s) => s.mailboxes.includes(mailbox));
   }
 
   /**

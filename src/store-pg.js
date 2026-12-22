@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS mail_messages (
   UNIQUE (mailbox, provider_id)
 );
 CREATE INDEX IF NOT EXISTS mail_messages_mailbox_received ON mail_messages (mailbox, received_at DESC);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint   text PRIMARY KEY,
+  p256dh     text NOT NULL,
+  auth       text NOT NULL,
+  user_sub   text NOT NULL,
+  mailboxes  text[] NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 `;
 
 const COLUMNS = `id, mailbox, provider_id, from_addr, recipients, subject, text_body, markdown_body,
@@ -106,6 +114,31 @@ export class PgStore {
     } catch (err) {
       throw new TransientError(`purge failed: ${err?.code ?? err?.name ?? 'error'}`);
     }
+  }
+
+  async saveSubscription(s) {
+    await this.query(
+      `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_sub, mailboxes)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (endpoint) DO UPDATE SET p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
+         user_sub = EXCLUDED.user_sub, mailboxes = EXCLUDED.mailboxes`,
+      [s.endpoint, s.p256dh, s.auth, s.userSub, s.mailboxes],
+    );
+  }
+
+  async deleteSubscription(endpoint, userSub = null) {
+    await this.query(
+      `DELETE FROM push_subscriptions WHERE endpoint = $1 AND ($2::text IS NULL OR user_sub = $2)`,
+      [endpoint, userSub],
+    );
+  }
+
+  async subscriptionsFor(mailbox) {
+    const rows = await this.query(
+      `SELECT endpoint, p256dh, auth, user_sub, mailboxes FROM push_subscriptions WHERE $1 = ANY(mailboxes)`,
+      [mailbox],
+    );
+    return rows.map((r) => ({ endpoint: r.endpoint, p256dh: r.p256dh, auth: r.auth, userSub: r.user_sub, mailboxes: r.mailboxes }));
   }
 
   async close() {

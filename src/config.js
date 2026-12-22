@@ -10,7 +10,9 @@ export function loadConfig(env = process.env) {
   const spamThreshold = positiveNumber(env, 'SPAM_THRESHOLD');
   // STORE=memory is for local runs and tests only; production uses Postgres.
   const store = env.STORE === 'memory' ? 'memory' : 'postgres';
+  const web = webConfig(env);
   return {
+    ...web,
     store,
     databaseUrl: store === 'postgres' ? required(env, 'DATABASE_URL') : null,
     domain,
@@ -92,4 +94,54 @@ export function parseTokens(raw) {
     }
     return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String) };
   });
+}
+
+/**
+ * Web sign-in and push are optional. Web is on when OIDC_ISSUER is set; push is on when
+ * all three VAPID_* values are set.
+ */
+export function webConfig(env) {
+  const web = {
+    web: false,
+    publicUrl: '',
+    oidcIssuer: '',
+    oidcClientId: '',
+    oidcClientSecret: '',
+    oidcGroupsClaim: env.OIDC_GROUPS_CLAIM || 'groups',
+    sessionSecret: '',
+    webGroupMailboxes: {},
+    vapid: null,
+    vapidPublicKey: '',
+    vapidPrivateKey: '',
+  };
+  if (env.VAPID_PUBLIC_KEY || env.VAPID_PRIVATE_KEY || env.VAPID_SUBJECT) {
+    web.vapidPublicKey = required(env, 'VAPID_PUBLIC_KEY');
+    web.vapidPrivateKey = required(env, 'VAPID_PRIVATE_KEY');
+    web.vapid = { publicKey: web.vapidPublicKey, privateKey: web.vapidPrivateKey, subject: required(env, 'VAPID_SUBJECT') };
+  }
+  if (!env.OIDC_ISSUER) return web;
+  web.web = true;
+  web.publicUrl = required(env, 'PUBLIC_URL').replace(/\/$/, '');
+  if (!/^https:\/\//.test(web.publicUrl) && !/^http:\/\/localhost(:\d+)?$/.test(web.publicUrl)) {
+    throw new Error('PUBLIC_URL must be https (http only for localhost)');
+  }
+  web.oidcIssuer = required(env, 'OIDC_ISSUER');
+  web.oidcClientId = required(env, 'OIDC_CLIENT_ID');
+  web.oidcClientSecret = env.OIDC_CLIENT_SECRET || '';
+  web.sessionSecret = required(env, 'SESSION_SECRET');
+  if (web.sessionSecret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
+  web.webGroupMailboxes = parseGroupMap(required(env, 'WEB_GROUP_MAILBOXES'));
+  return web;
+}
+
+/** WEB_GROUP_MAILBOXES: JSON object, group claim value -> array of mailbox names. */
+export function parseGroupMap(raw) {
+  const obj = JSON.parse(raw);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('WEB_GROUP_MAILBOXES must be a JSON object');
+  for (const [g, list] of Object.entries(obj)) {
+    if (!Array.isArray(list) || !list.every((m) => typeof m === 'string')) {
+      throw new Error(`WEB_GROUP_MAILBOXES["${g}"] must be an array of mailbox names`);
+    }
+  }
+  return obj;
 }

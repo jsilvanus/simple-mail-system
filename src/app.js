@@ -9,8 +9,11 @@ import { resolveMailboxes } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
 import { downloadAttachment } from './attachments.js';
+import { handleWeb } from './web.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
+const MAX_SMALL_JSON = 16 * 1024;
+const NO_PUSH = { enabled: false, async newMail() {} };
 
 /** Default audit sink: one JSON line per event. Never bodies or addresses. */
 export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit: e })}\n`);
@@ -18,7 +21,7 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 /**
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
-export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment }) {
+export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null }) {
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey }) : null;
   const handleInbound = async (msg) => {
     const mailboxes = resolveMailboxes(msg.recipients, cfg);
@@ -45,16 +48,34 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
           )
           .catch(() => {});
       }
+      if (result === 'stored' && !quarantined) {
+        notifier.newMail(mailbox, audit).catch(() => {});
+      }
       results.push(result);
     }
     audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: mailboxes.length, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
     return { status: results.includes('stored') ? 'stored' : 'duplicate' };
   };
 
+  const readJson = async (req) => {
+    const raw = await readBody(req, MAX_SMALL_JSON);
+    if (raw === null) return null;
+    try {
+      const v = JSON.parse(raw);
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+    } catch {
+      return null;
+    }
+  };
+
   return createServer(async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/healthz') {
         return send(res, 200, { ok: true });
+      }
+      if (cfg.web && web) {
+        const url = new URL(req.url, 'http://localhost');
+        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, audit })) return;
       }
       if (req.url === '/brevo/inbound') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -124,7 +145,7 @@ export function publicMessage(m) {
 }
 
 /** Resolves null when the body exceeds the limit. The rest is drained without buffering. */
-function readBody(req) {
+function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     let tooLarge = false;
@@ -132,7 +153,7 @@ function readBody(req) {
     req.on('data', (c) => {
       if (tooLarge) return;
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         tooLarge = true;
         chunks.length = 0;
         return;
