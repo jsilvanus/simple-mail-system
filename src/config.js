@@ -46,6 +46,10 @@ export function loadConfig(env = process.env) {
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),
     // Total stored attachment bytes per tenant; 0 = unlimited. TENANTS entries may override it.
     attachmentQuotaBytes,
+    // Apps: APP_SECRET_KEY (32 bytes, base64) encrypts forward secrets. APP_ADMIN_GROUP ('{tenant}' is
+    // replaced) may manage apps in a tenant.
+    appSecretKey: (env.APP_SECRET_KEY || '').trim(),
+    appAdminGroup: (env.APP_ADMIN_GROUP || '').trim(),
     // Object storage for attachment copies. Unset = downloads come from Brevo.
     s3: env.S3_BUCKET
       ? {

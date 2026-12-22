@@ -34,6 +34,8 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `DEFAULT_TENANT_ID` | no | Id of the `MAIL_DOMAIN` tenant, e.g. the group's tenant name. Default `default`. Members of the group `parish/<id>` then belong to this tenant. |
 | `MAX_ATTACHMENT_BYTES` | no | Largest attachment Postify copies, serves or returns over MCP. Default 10485760 (10 MB). |
 | `TENANT_ATTACHMENT_QUOTA_BYTES` | no | Total stored attachment bytes per tenant. `0` (default) = unlimited. A `TENANTS` entry may set `attachmentQuotaBytes`. |
+| `APP_SECRET_KEY` | with apps | 32 bytes, base64. Encrypts each app's forward secret (AES-256-GCM). Generate with `openssl rand -base64 32`. Keep it out of the repo. |
+| `APP_ADMIN_GROUP` | no | Members of this group may manage the apps of a tenant (`/apps`). `{tenant}` is replaced by the tenant id. Unset = nobody. |
 | `S3_BUCKET` | no | Bucket for attachment copies. Unset = attachments are read from Brevo while it keeps them. |
 | `S3_REGION` | no | Default `us-east-1`. |
 | `S3_ENDPOINT` | no | Needed for S3-compatible stores (VersityGW, MinIO, Hetzner Object Storage). |
@@ -70,6 +72,14 @@ With `S3_BUCKET` set, each attachment is copied to object storage in the backgro
 Downloads always pass through Postify after the access check (`/attachment/<message id>/<index>` in the web app, `get_attachment` over MCP). There are no presigned URLs. A pending attachment answers 409 and an MCP call says to try again. Without S3, or for a copy made before S3 was set, downloads come from Brevo while Brevo keeps the attachment.
 
 Retention deletes the copies of the messages it removes.
+
+## Apps
+
+An app owns an address `<app>[+channel]@<domain>` in its tenant. A person cannot reserve that slug, and an app cannot take a slug someone has used. An app's mail is stored under the app and forwarded to it, signed with the app's own secret. The channel travels with the message; the app decides what a channel means.
+
+Admins (`APP_ADMIN_GROUP`) manage apps at `/apps`: add an app, set its forward address and secret, create or revoke API keys. A key is shown once and stored only as a hash. An app's key connects to `/mcp` and reads only that app's mail. Forward secrets are stored encrypted with `APP_SECRET_KEY`, so back that key up with the database: without it the stored secrets cannot be read.
+
+Environment routes (`MAIL_ROUTES`) keep working alongside apps.
 
 ## Forwarding to apps
 

@@ -82,7 +82,8 @@ export async function resolveTargets(recipients, cfg, store) {
   }
   for (const [tenantId, target] of byTenant) {
     for (const slug of [...target.personal.keys()]) {
-      if (!(await store.slugOwner(slug, tenantId))) target.personal.delete(slug);
+      // An app's slug counts as a personal address too: its mail goes to the app.
+      if (!(await store.slugOwner(slug, tenantId)) && !(await store.appGet(slug, tenantId))) target.personal.delete(slug);
     }
   }
   return byTenant;

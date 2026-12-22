@@ -1,4 +1,5 @@
 import { safeType } from './attachments.js';
+import { APP_SLUG, newAppKey, newKeyId, hashAppKey, encryptSecret } from './apps.js';
 // Read-only web interface and sign-in. Routes:
 //   GET  /login, GET /callback      OIDC sign-in (authorization code, PKCE, nonce)
 //   POST /logout
@@ -57,7 +58,7 @@ export function groupsFromClaims(claims, cfg) {
  * @returns {Promise<boolean>} true when the request was handled here
  */
 export async function handleWeb(req, res, url, ctx) {
-  const { cfg, store, web, notifier, readJson, readForm, audit, attachments } = ctx;
+  const { cfg, store, web, notifier, readJson, readForm, audit, attachments, appKey } = ctx;
   // Internal links and redirects carry PUBLIC_URL's path (e.g. /postify); the app sees paths without it.
   const base = cfg.basePath || '';
   const at = (p) => base + p;
@@ -143,6 +144,8 @@ export async function handleWeb(req, res, url, ctx) {
         mailboxes: id === defaultId ? mailboxes : [],
         // Any member may reserve an address; SLUG_RESERVE_GROUP ('{tenant}' is replaced) restricts it.
         canReserve: cfg.slugReserveGroup ? groups.includes(cfg.slugReserveGroup.replaceAll('{tenant}', id)) : true,
+        // Apps: the admins of a tenant (APP_ADMIN_GROUP, '{tenant}' is replaced).
+        appAdmin: cfg.appAdminGroup ? groups.includes(cfg.appAdminGroup.replaceAll('{tenant}', id)) : false,
       }));
       if (list.length === 0) {
         audit({ at: new Date().toISOString(), event: 'login_no_access' });
@@ -219,6 +222,85 @@ export async function handleWeb(req, res, url, ctx) {
     return redirect(at(`/mailbox/${encodeURIComponent(slug)}?channel=${encodeURIComponent(channel)}`));
   }
 
+  // Apps: the admins of a tenant manage its apps here. A new API key is shown once; a forward secret is never shown.
+  const appNotices = ['appBadSlug', 'appBadUrl', 'appNoSecretKey', 'appTaken', 'appAdded', 'appSaved', 'appKeyRevoked', 'appNotFound'];
+  if (url.pathname === '/apps' || url.pathname.startsWith('/apps/')) {
+    if (!session) return redirect(at('/login'));
+    if (!current?.appAdmin) return notFound();
+    const isPost = req.method === 'POST';
+    if (!isPost && url.pathname !== '/apps') return notFound();
+    if (isPost && !sameOrigin(req, cfg.publicUrl)) return notFound();
+    const form = isPost ? await readForm(req) : null;
+    if (isPost && !form) return redirect(at('/apps'));
+    let notice = url.searchParams.get('n');
+    let newKey = null;
+    if (isPost) {
+      const slug = String(form.get('slug') ?? '').trim().toLowerCase();
+      const secret = String(form.get('forwardSecret') ?? '');
+      const forwardUrl = String(form.get('forwardUrl') ?? '').trim();
+      const urlOk = forwardUrl === '' || /^https?:\/\/\S+$/.test(forwardUrl);
+      if (url.pathname === '/apps/add') {
+        const name = String(form.get('name') ?? '').trim().slice(0, 80);
+        if (!APP_SLUG.test(slug)) notice = 'appBadSlug';
+        else if (!name || !urlOk) notice = 'appBadUrl';
+        else if (secret && !appKey) notice = 'appNoSecretKey';
+        else notice = (await store.appAdd(tid, slug, { name, forwardUrl, forwardSecretEnc: secret ? encryptSecret(secret, appKey) : '' })) === 'ok' ? 'appAdded' : 'appTaken';
+      } else if (url.pathname === '/apps/forward') {
+        const app = await store.appGet(slug, tid);
+        if (!app) notice = 'appNotFound';
+        else if (!urlOk) notice = 'appBadUrl';
+        else if (secret && !appKey) notice = 'appNoSecretKey';
+        else {
+          await store.appSetForward(tid, slug, forwardUrl, secret ? encryptSecret(secret, appKey) : app.forwardSecretEnc);
+          notice = 'appSaved';
+        }
+      } else if (url.pathname === '/apps/key') {
+        if (!(await store.appGet(slug, tid))) notice = 'appNotFound';
+        else {
+          newKey = newAppKey();
+          const label = String(form.get('label') ?? '').trim().slice(0, 60) || 'key';
+          await store.appKeyAdd(tid, slug, { id: newKeyId(), hash: hashAppKey(newKey), label });
+          notice = null;
+        }
+      } else if (url.pathname === '/apps/key/revoke') {
+        notice = (await store.appKeyRevoke(tid, slug, String(form.get('id') ?? ''))) ? 'appKeyRevoked' : 'appNotFound';
+      } else {
+        return notFound();
+      }
+      audit({ at: new Date().toISOString(), event: 'app_admin', action: url.pathname, tenant: tid });
+      if (!newKey) return redirect(at('/apps' + (notice ? '?n=' + encodeURIComponent(notice) : '')));
+    }
+    const apps = await store.appList(tid);
+    const items = [];
+    for (const a of apps) {
+      const keys = await store.appKeysFor(tid, a.slug);
+      const slugField = `<input type="hidden" name="slug" value="${esc(a.slug)}">`;
+      items.push(`<section>
+<h2>${esc(a.name)} <code>${esc(a.slug)}</code></h2>
+<p class="muted">${esc(a.forwardUrl || t(lang, 'appNoForward'))}</p>
+<form method="post" action="${at('/apps/forward')}">${slugField}<label>${esc(t(lang, 'appForwardUrl'))} <input name="forwardUrl" type="url" value="${esc(a.forwardUrl)}"></label> <label>${esc(t(lang, 'appForwardSecret'))} <input name="forwardSecret" type="password" autocomplete="new-password"></label> <button type="submit">${esc(t(lang, 'appSave'))}</button></form>
+<form method="post" action="${at('/apps/key')}" class="inline">${slugField}<label>${esc(t(lang, 'appKeyLabel'))} <input name="label" maxlength="60"></label> <button type="submit">${esc(t(lang, 'appNewKey'))}</button></form>
+<ul>${keys.map((k) => `<li>${esc(k.label)} <span class="muted">${esc(k.createdAt.slice(0, 16).replace('T', ' '))}${k.revokedAt ? ` · ${esc(t(lang, 'appRevoked'))}` : ` <form method="post" action="${at('/apps/key/revoke')}" class="inline">${slugField}<input type="hidden" name="id" value="${esc(k.id)}"><button type="submit">${esc(t(lang, 'appRevoke'))}</button></form>`}</span></li>`).join('') || `<li class="muted">${esc(t(lang, 'appNoKeys'))}</li>`}</ul>
+</section>`);
+    }
+    const noticeHtml = notice && appNotices.includes(notice) ? `<p class="notice" role="status">${esc(t(lang, notice))}</p>` : '';
+    const keyHtml = newKey ? `<div class="notice"><p>${esc(t(lang, 'appKeyOnce'))}</p><p><code>${esc(newKey)}</code></p></div>` : '';
+    const body = `<h1>${esc(t(lang, 'appsTitle'))}</h1>
+<p>${esc(t(lang, 'appsHelp'))}</p>
+${noticeHtml}${keyHtml}${items.join('\n')}
+<section>
+<h2>${esc(t(lang, 'appAddTitle'))}</h2>
+<form method="post" action="${at('/apps/add')}">
+<label>${esc(t(lang, 'appSlug'))} <input name="slug" required maxlength="32" pattern="[a-z0-9][a-z0-9-]{0,30}[a-z0-9]"></label>
+<label>${esc(t(lang, 'appName'))} <input name="name" required maxlength="80"></label>
+<label>${esc(t(lang, 'appForwardUrl'))} <input name="forwardUrl" type="url"></label>
+<label>${esc(t(lang, 'appForwardSecret'))} <input name="forwardSecret" type="password" autocomplete="new-password"></label>
+<button type="submit">${esc(t(lang, 'appAdd'))}</button>
+</form>
+</section>`;
+    return send(200, P({ title: t(lang, 'appsTitle'), lang, user: true, body }));
+  }
+
   if (req.method !== 'GET') return false;
 
   if (url.pathname === '/') {
@@ -232,6 +314,7 @@ export async function handleWeb(req, res, url, ctx) {
       rows.push(`<li><a href="${at('/mailbox/' + encodeURIComponent(m))}">${esc(m)}</a> <span class="muted">${esc(t(lang, 'messagesCount', count))}</span></li>`);
     }
     // Several tenants: a switcher. Each link sets the tenant cookie and returns here.
+    const appsLink = current?.appAdmin ? `<p><a href="${at('/apps')}">${esc(t(lang, 'appsTitle'))}</a></p>` : '';
     const switcher = tenants.length > 1
       ? `<nav class="tenants" aria-label="${esc(t(lang, 'tenantsTitle'))}"><p>${tenants.map((x) => `<a href="${at('/tenant?id=' + encodeURIComponent(x.id))}" class="chip${x.id === tid ? ' active' : ''}">${esc(x.id)}</a>`).join(' ')}</p></nav>`
       : '';
@@ -246,7 +329,7 @@ export async function handleWeb(req, res, url, ctx) {
     const pushBox = notifier.enabled
       ? `<p><button type="button" id="push-enable" hidden data-done="${esc(t(lang, 'notificationsDone'))}" data-denied="${esc(t(lang, 'notificationsDenied'))}" data-unavailable="${esc(t(lang, 'notificationsUnavailable'))}" data-failed="${esc(t(lang, 'notificationsFailed'))}">${esc(t(lang, 'notificationsOn'))}</button> <span id="push-status" class="muted"></span></p>`
       : '';
-    return send(200, P({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${switcher}${addressBox}${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
+    return send(200, P({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${switcher}${appsLink}${addressBox}${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
   }
 
   if (!session) {
