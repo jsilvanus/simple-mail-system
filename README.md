@@ -26,14 +26,21 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `RETENTION_DAYS` | yes | Days a message is kept, applied to every mailbox that has a route. |
 | `SPAM_THRESHOLD` | yes | Spam score above which a message is quarantined. |
 | `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
-| `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. |
+| `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. A route may add `"forward":"https://app.example.org/internal/mail","keyId":"my-app"` to push each stored message to that app (see Forwarding). |
 | `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."]}]`. Only hashes are stored. |
 | `MAX_ATTACHMENT_BYTES` | no | Reserved for attachment download (not in v1). |
+| `FORWARD_SECRET_<KEYID>` | when a route forwards | HMAC secret for that route's `keyId` (upper-cased, dashes as underscores). |
 | `PORT` | no | Default 3000. |
 
 There are no committed defaults for the domain, retention or spam threshold.
 
 Create a token: `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` gives the client's secret. Store `sha256` of it in `MCP_TOKENS`, and give the secret to the client once.
+
+## Forwarding to apps
+
+A route with `forward` gets a signed POST of `{ mailbox, message }` for each stored, non-quarantined message. Headers: `x-mail-key-id`, `x-mail-timestamp` (unix seconds), `x-mail-signature: sha256=HMAC-SHA256(secret, timestamp + "." + body)`. The app must reject a bad signature or a timestamp more than 5 minutes off. `verifyRequest` in `src/forward.js` does this check. Attachment download tokens are never forwarded.
+
+Delivery is best effort: 3 retries with backoff, then an audit line. The message stays in the store. A durable retry queue comes with the Postgres store.
 
 ## MCP tools (read-only)
 
@@ -57,9 +64,8 @@ No runtime dependencies: Node.js 20 or later, built-in modules only.
 
 ## Not yet built
 
-- Forwarding to apps (signed HTTP push per route).
 - Attachment download.
-- Postgres store and retention job against it.
+- Postgres store (durable forwarding retry queue depends on it).
 - Confirmation of Brevo's payload shape against a real delivery, and of the webhook IP ranges.
 
 ## Licence

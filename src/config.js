@@ -13,7 +13,7 @@ export function loadConfig(env = process.env) {
     retentionDays,
     spamThreshold,
     brevoWebhookToken: required(env, 'BREVO_WEBHOOK_TOKEN'),
-    routes: parseRoutes(env.MAIL_ROUTES || '[]'),
+    routes: withSecrets(parseRoutes(env.MAIL_ROUTES || '[]'), env),
     mcpTokens: parseTokens(env.MCP_TOKENS || '[]'),
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),
     port: Number(env.PORT || 3000),
@@ -44,7 +44,32 @@ export function parseRoutes(raw) {
     if (!r || typeof r.local !== 'string' || typeof r.mailbox !== 'string') {
       throw new Error('each MAIL_ROUTES entry needs string "local" and "mailbox"');
     }
-    return { local: r.local.toLowerCase(), mailbox: r.mailbox };
+    const route = { local: r.local.toLowerCase(), mailbox: r.mailbox };
+    if (r.forward !== undefined) {
+      if (typeof r.forward !== 'string' || typeof r.keyId !== 'string' || !/^[a-z0-9-]+$/.test(r.keyId)) {
+        throw new Error('a route with "forward" needs a "keyId" (a-z, 0-9, dash)');
+      }
+      const url = new URL(r.forward);
+      const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+      if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+        throw new Error('forward URL must be https (http only for localhost)');
+      }
+      route.forward = r.forward;
+      route.keyId = r.keyId;
+    }
+    return route;
+  });
+}
+
+/**
+ * Attaches the signing secret for each forwarding route from FORWARD_SECRET_<KEYID>
+ * (key id upper-cased, dashes turned into underscores). Missing secret is a startup error.
+ */
+export function withSecrets(routes, env) {
+  return routes.map((r) => {
+    if (!r.forward) return r;
+    const name = `FORWARD_SECRET_${r.keyId.toUpperCase().replace(/-/g, '_')}`;
+    return { ...r, secret: required(env, name) };
   });
 }
 
