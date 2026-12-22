@@ -90,7 +90,7 @@ const TOOLS = [
 
 /**
  * @param {any} body parsed JSON-RPC request or batch
- * @param {{ token: any, store: any, audit: (e: object) => void, fetchAttachment?: (token: string) => Promise<Buffer> }} ctx
+ * @param {{ token: any, store: any, audit: (e: object) => void, attachments?: { read: (att: any) => Promise<Buffer> } }} ctx
  * @returns {object|null} response, or null for notifications
  */
 export async function handleRpc(body, ctx) {
@@ -174,12 +174,13 @@ async function callTool(params, ctx) {
     record(name, { ids: m ? [m.id] : [] });
     const att = m?.attachments?.[args.index];
     if (!att) return text(JSON.stringify({ found: false }));
-    if (!att.downloadToken) return text('attachment is not downloadable', true);
-    if (!ctx.fetchAttachment) return text('attachment download is not configured', true);
+    if (!att.downloadToken && att.state !== 'stored') return text('attachment is not downloadable', true);
+    if (!ctx.attachments) return text('attachment download is not configured', true);
     let bytes;
     try {
-      bytes = await ctx.fetchAttachment(att.downloadToken);
+      bytes = await ctx.attachments.read(att);
     } catch (err) {
+      if (err?.name === 'AttachmentPending') return text('attachment is still being copied, try again later', true);
       return text(err?.name === 'AttachmentTooLarge' ? 'attachment is larger than the limit' : 'attachment unavailable', true);
     }
     return text(JSON.stringify({ notice: UNTRUSTED, name: att.name, contentType: att.contentType, size: bytes.length, contentBase64: bytes.toString('base64') }));

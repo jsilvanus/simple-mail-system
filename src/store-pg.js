@@ -191,6 +191,42 @@ export class PgStore {
     }
   }
 
+  // --- attachment copies -------------------------------------------------------
+
+  /** Sets fields of one attachment of one message, in the message's tenant only. */
+  async setAttachment(id, tenant, index, patch) {
+    await this.query(
+      `UPDATE mail_messages
+       SET attachments = jsonb_set(attachments, $3::text[], (attachments->($4::int)) || $5::jsonb)
+       WHERE id = $1 AND tenant_id = $2 AND jsonb_array_length(attachments) > $4::int`,
+      [id, tenant, [String(index)], index, JSON.stringify(patch)],
+    );
+  }
+
+  /** @returns {Promise<number>} bytes of attachment copies stored for the tenant */
+  async storedBytes(tenant) {
+    const r = await this.query(
+      `SELECT COALESCE(SUM((a->>'storedBytes')::bigint), 0)::text AS n
+       FROM mail_messages m, jsonb_array_elements(m.attachments) a
+       WHERE m.tenant_id = $1 AND a->>'state' = 'stored'`,
+      [tenant],
+    );
+    return Number(r[0].n);
+  }
+
+  /** @returns {Promise<string[]>} object keys of messages that retention is about to remove */
+  async expiredAttachmentKeys(retentionDays, _now = null, tenant = null) {
+    const r = await this.query(
+      `SELECT a->>'key' AS key
+       FROM mail_messages m, jsonb_array_elements(m.attachments) a
+       WHERE a->>'key' IS NOT NULL
+         AND m.received_at < now() - ($1::double precision * interval '1 day')
+         AND ($2::text IS NULL OR m.tenant_id = $2)`,
+      [retentionDays, tenant],
+    );
+    return r.map((x) => x.key);
+  }
+
   // --- push --------------------------------------------------------------------
 
   async saveSubscription(s) {

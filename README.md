@@ -32,6 +32,14 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `MAX_CHANNELS_PER_SLUG` | no | Channels one address may have. Mail to a new channel beyond this goes to the main address. Default 50. |
 | `RESERVED_NAMES` | no | Comma-separated extra names no one may reserve. Shared mailbox names and common role names (`admin`, `postmaster`, `info`, `noreply`, ...) are always reserved. |
 | `DEFAULT_TENANT_ID` | no | Id of the `MAIL_DOMAIN` tenant, e.g. the group's tenant name. Default `default`. Members of the group `parish/<id>` then belong to this tenant. |
+| `MAX_ATTACHMENT_BYTES` | no | Largest attachment Postify copies, serves or returns over MCP. Default 10485760 (10 MB). |
+| `TENANT_ATTACHMENT_QUOTA_BYTES` | no | Total stored attachment bytes per tenant. `0` (default) = unlimited. A `TENANTS` entry may set `attachmentQuotaBytes`. |
+| `S3_BUCKET` | no | Bucket for attachment copies. Unset = attachments are read from Brevo while it keeps them. |
+| `S3_REGION` | no | Default `us-east-1`. |
+| `S3_ENDPOINT` | no | Needed for S3-compatible stores (VersityGW, MinIO, Hetzner Object Storage). |
+| `S3_ACCESS_KEY_ID` | with `S3_BUCKET` | Access key of the bucket. |
+| `S3_SECRET_ACCESS_KEY` | with `S3_BUCKET` | Secret key of the bucket. |
+| `S3_FORCE_PATH_STYLE` | no | `true` for most S3-compatible stores. |
 | `TENANTS` | no | JSON array of further tenants: `[{"id":"riihimaki","domain":"posti.example.net","spamThreshold":2,"retentionDays":30}]`. Each tenant has its own mail domain, addresses, channels, spam threshold and retention. `MAIL_DOMAIN` is the tenant named by `DEFAULT_TENANT_ID` (default `default`). |
 | `TENANT_GROUP_PATTERN` | no | Regular expression for group claims that name a tenant; the first capture is the tenant id. Default `^parish/([a-z0-9-]+)(?:/\|$)`. |
 | `SLUG_RESERVE_GROUP` | no | Group claim whose members may reserve an address; `{tenant}` is replaced by the tenant id. Empty: every member of a tenant may reserve. |
@@ -54,6 +62,14 @@ A tenant is one organisation with its own mail domain. The recipient's domain de
 A signed-in person reserves one name, first come first served: mail to `<name>@<domain>` appears in their mailbox. A reserved name belongs to the account, and a released name is never given to anyone else, because old mail may still arrive for it. Mail to a name nobody holds is accepted by Brevo and not stored.
 
 `<name>+<channel>@<domain>` puts mail in a channel. A channel appears when its first message arrives and needs no setup. The owner can filter by channel, mute its notifications, or block it, after which its mail is dropped. Channel names are lower-case letters, digits and dashes, up to 32 characters.
+
+## Attachments
+
+With `S3_BUCKET` set, each attachment is copied to object storage in the background after its message is saved. An attachment is `pending` until the copy lands, then `stored`, or `failed` with a reason (`too_large`, `quota`, `unavailable`). Keys are `<tenant>/<message id>/<index>`, so they carry no file names or addresses. Transient errors retry with backoff. Quarantined mail is not copied.
+
+Downloads always pass through Postify after the access check (`/attachment/<message id>/<index>` in the web app, `get_attachment` over MCP). There are no presigned URLs. A pending attachment answers 409 and an MCP call says to try again. Without S3, or for a copy made before S3 was set, downloads come from Brevo while Brevo keeps the attachment.
+
+Retention deletes the copies of the messages it removes.
 
 ## Forwarding to apps
 

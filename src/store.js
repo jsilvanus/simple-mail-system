@@ -166,6 +166,36 @@ export class MemoryStore {
     return m;
   }
 
+  // --- attachment copies -------------------------------------------------------
+
+  /** Sets fields of one attachment of one message, in the message's tenant only. */
+  async setAttachment(id, tenant, index, patch) {
+    const m = this.messages.get(id);
+    if (!m || m.tenant !== tenant || !m.attachments[index]) return;
+    m.attachments[index] = { ...m.attachments[index], ...patch };
+  }
+
+  /** @returns {Promise<number>} bytes of attachment copies stored for the tenant */
+  async storedBytes(tenant) {
+    let n = 0;
+    for (const m of this.messages.values()) {
+      if (m.tenant !== tenant) continue;
+      for (const a of m.attachments) if (a.state === 'stored') n += a.storedBytes || 0;
+    }
+    return n;
+  }
+
+  /** @returns {Promise<string[]>} object keys of messages that retention is about to remove */
+  async expiredAttachmentKeys(retentionDays, now = new Date(), tenant = null) {
+    const cutoff = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
+    const keys = [];
+    for (const m of this.messages.values()) {
+      if ((tenant !== null && m.tenant !== tenant) || Date.parse(m.receivedAt) >= cutoff) continue;
+      for (const a of m.attachments) if (a.key) keys.push(a.key);
+    }
+    return keys;
+  }
+
   /**
    * Retention: drop every message received more than `retentionDays` ago.
    * @param {number} retentionDays

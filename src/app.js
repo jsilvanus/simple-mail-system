@@ -8,7 +8,7 @@ import { normalizeItem } from './normalize.js';
 import { resolveTargets } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
-import { downloadAttachment } from './attachments.js';
+import { downloadAttachment, copyAttachment, readAttachment } from './attachments.js';
 import { handleWeb } from './web.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
@@ -21,8 +21,20 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 /**
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
-export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null }) {
-  const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey }) : null;
+export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null, objects = null }) {
+  const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey, maxBytes: cfg.maxAttachmentBytes }) : null;
+  const attachmentReader = { read: (att) => readAttachment({ att, objects, fetchAttachment }) };
+  // With object storage, each attachment of a visible copy is queued for copying (state 'pending').
+  // Quarantined copies are never shown, so they are not copied.
+  const withCopyState = (attachments, visible) =>
+    attachments.map((a) => (visible && objects && fetchAttachment && a.downloadToken ? { ...a, state: 'pending' } : a));
+  const scheduleCopies = (id, tenantId, tenant, attachments) => {
+    attachments.forEach((a, index) => {
+      if (a.state !== 'pending') return;
+      copyAttachment({ tenant: tenantId, msgId: id, index, att: a, store, objects, fetchAttachment, maxBytes: cfg.maxAttachmentBytes, quotaBytes: tenant.attachmentQuotaBytes ?? 0 })
+        .catch((err) => audit({ at: new Date().toISOString(), event: 'attachment_copy_error', name: err?.name ?? 'Error' }));
+    });
+  };
   const handleInbound = async (msg) => {
     const byTenant = await resolveTargets(msg.recipients, cfg, store);
     if (byTenant.size === 0) {
@@ -38,7 +50,9 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         copies += 1;
         // Each copy gets its own server id; the dedupe key is (tenant, mailbox, providerId).
         const id = randomUUID();
-        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox, quarantined, channel: null });
+        const attachments = withCopyState(msg.attachments, !quarantined);
+        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox, quarantined, channel: null, attachments });
+        if (result === 'stored') scheduleCopies(id, tenantId, tenant, attachments);
         const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
         if (result === 'stored' && route && !quarantined) {
           // Fire and forget: the message is already stored, so Brevo gets its 200 now.
@@ -66,7 +80,9 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
           continue;
         }
         const id = randomUUID();
-        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox: slug, quarantined, channel: pick.channel });
+        const attachments = withCopyState(msg.attachments, !quarantined);
+        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox: slug, quarantined, channel: pick.channel, attachments });
+        if (result === 'stored') scheduleCopies(id, tenantId, tenant, attachments);
         if (result === 'stored' && !quarantined && !pick.muted) {
           notifier.newMail(slug, audit, tenantId).catch(() => {});
         }
@@ -128,7 +144,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (cfg.web && web) {
         const url = new URL(req.url, 'http://localhost');
-        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit })) return;
+        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit, attachments: attachmentReader })) return;
       }
       if (req.url === '/brevo/inbound') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -158,7 +174,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         } catch {
           return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         }
-        const out = await handleRpc(body, { token, store, audit });
+        const out = await handleRpc(body, { token, store, audit, attachments: attachmentReader });
         if (out === null || (Array.isArray(out) && out.length === 0)) {
           res.writeHead(202);
           return res.end();

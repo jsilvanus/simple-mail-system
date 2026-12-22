@@ -1,3 +1,4 @@
+import { safeType } from './attachments.js';
 // Read-only web interface and sign-in. Routes:
 //   GET  /login, GET /callback      OIDC sign-in (authorization code, PKCE, nonce)
 //   POST /logout
@@ -56,7 +57,7 @@ export function groupsFromClaims(claims, cfg) {
  * @returns {Promise<boolean>} true when the request was handled here
  */
 export async function handleWeb(req, res, url, ctx) {
-  const { cfg, store, web, notifier, readJson, readForm, audit } = ctx;
+  const { cfg, store, web, notifier, readJson, readForm, audit, attachments } = ctx;
   // Internal links and redirects carry PUBLIC_URL's path (e.g. /postify); the app sees paths without it.
   const base = cfg.basePath || '';
   const at = (p) => base + p;
@@ -293,13 +294,37 @@ ${channelBox}
     return send(200, P({ title: name, lang, user: true, body }));
   }
 
+  // Attachment bytes: only after the same access check as the message. Never a presigned URL.
+  const attachmentRoute = url.pathname.match(/^\/attachment\/([0-9a-f-]{36})\/(\d{1,3})$/i);
+  if (req.method === 'GET' && attachmentRoute) {
+    const m = await store.get(attachmentRoute[1], await allowedMailboxes(), tid);
+    const att = m?.attachments?.[Number(attachmentRoute[2])];
+    if (!att || !attachments) return notFound();
+    let bytes;
+    try {
+      bytes = await attachments.read(att);
+    } catch (err) {
+      if (err?.name === 'AttachmentPending') return send(409, P({ title: t(lang, 'notFound'), lang, body: `<p>${esc(t(lang, 'attachmentPending'))}</p>` }));
+      return notFound();
+    }
+    res.writeHead(200, {
+      'content-type': safeType(att.contentType),
+      'content-length': bytes.length,
+      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(att.name || 'file')}`,
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'private, no-store',
+    });
+    res.end(bytes);
+    return true;
+  }
+
   if (url.pathname.startsWith('/message/')) {
     const id = url.pathname.slice('/message/'.length);
     const m = /^[0-9a-f-]{36}$/i.test(id) ? await store.get(id, await allowedMailboxes(), tid) : null;
     if (!m) return notFound();
     const text = m.text || m.markdown || '';
     const atts = m.attachments.length
-      ? `<p class="muted">${esc(t(lang, 'attachments'))}: ${m.attachments.map((a) => esc(a.name || 'file')).join(', ')} ${esc(t(lang, 'attachmentsNotShown'))}</p>`
+      ? `<p class="muted">${esc(t(lang, 'attachments'))}: ${m.attachments.map((a, i) => `<a href="${at('/attachment/' + m.id + '/' + i)}">${esc(a.name || 'file')}</a>`).join(', ')}</p>`
       : '';
     const body = `<article>
 <h1>${esc(m.subject || t(lang, 'noSubject'))}</h1>
