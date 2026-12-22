@@ -1,11 +1,12 @@
-# Runtime image for simple-mail-system. No dependencies to install.
+# Runtime image for simple-mail-system. Production dependencies only (pg).
 FROM node:22-alpine
 
 ENV NODE_ENV=production \
     PORT=3000
 
 WORKDIR /app
-COPY package.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 
 USER node
