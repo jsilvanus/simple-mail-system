@@ -39,9 +39,13 @@ export async function handleWeb(req, res, url, ctx) {
   // Internal links and redirects carry PUBLIC_URL's path (e.g. /postify); the app sees paths without it.
   const base = cfg.basePath || '';
   const at = (p) => base + p;
+  // Cookies live under the app's own path so other apps on the same host never see them.
+  const cookiePath = base || '/';
+  const ck = (name, value, opts) => cookieHeader(name, value, { path: cookiePath, secure, ...opts });
   const P = (opts) => page({ base, ...opts });
   const cookies = parseCookies(req.headers.cookie);
-  const lang = langFrom(cookies.pf_lang);
+  const secure = cfg.publicUrl.startsWith('https://');
+  const lang = langFrom(cookies.postify_lang);
   const send = (status, html, headers = {}) => {
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': CSP, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store', ...headers });
     res.end(html);
@@ -58,8 +62,7 @@ export async function handleWeb(req, res, url, ctx) {
     return true;
   };
   const notFound = () => send(404, P({ title: t(lang, 'notFound'), lang, body: `<h1>${esc(t(lang, 'notFound'))}</h1>` }));
-  const secure = cfg.publicUrl.startsWith('https://');
-  const session = readValue(cookies.pf_session, cfg.sessionSecret);
+  const session = readValue(cookies.postify_session, cfg.sessionSecret);
 
   if (req.method === 'GET' && url.pathname.startsWith('/static/')) {
     const name = url.pathname.slice('/static/'.length);
@@ -73,18 +76,18 @@ export async function handleWeb(req, res, url, ctx) {
   if (req.method === 'GET' && url.pathname.startsWith('/lang/')) {
     const code = url.pathname.slice('/lang/'.length);
     if (!LANGS.includes(code)) return notFound();
-    return redirect(at('/'), { 'set-cookie': cookieHeader('pf_lang', code, { maxAge: LANG_TTL, secure }) });
+    return redirect(at('/'), { 'set-cookie': ck('postify_lang', code, { maxAge: LANG_TTL }) });
   }
 
   if (req.method === 'GET' && url.pathname === '/login') {
     const tx = { state: randomToken(16), nonce: randomToken(16), ...pkcePair() };
     const location = authorizationUrl(web.meta, { clientId: cfg.oidcClientId, redirectUri: `${cfg.publicUrl}/callback`, state: tx.state, nonce: tx.nonce, challenge: tx.challenge });
-    return redirect(location, { 'set-cookie': cookieHeader('pf_tx', signValue({ state: tx.state, nonce: tx.nonce, verifier: tx.verifier }, cfg.sessionSecret, TX_TTL), { maxAge: TX_TTL, secure }) });
+    return redirect(location, { 'set-cookie': ck('postify_tx', signValue({ state: tx.state, nonce: tx.nonce, verifier: tx.verifier }, cfg.sessionSecret, TX_TTL), { maxAge: TX_TTL }) });
   }
 
   if (req.method === 'GET' && url.pathname === '/callback') {
-    const clear = cookieHeader('pf_tx', '', { maxAge: 0, secure });
-    const tx = readValue(cookies.pf_tx, cfg.sessionSecret);
+    const clear = ck('postify_tx', '', { maxAge: 0 });
+    const tx = readValue(cookies.postify_tx, cfg.sessionSecret);
     const failed = (status, extra = {}) => send(status, P({ title: t(lang, 'signInFailed'), lang, body: `<h1>${esc(t(lang, 'signInFailed'))}</h1><p>${esc(t(lang, 'tryAgain'))}</p><p><a href="${at('/login')}">${esc(t(lang, 'signIn'))}</a></p>` }), { 'set-cookie': clear, ...extra });
     if (url.searchParams.has('error') || !tx || tx.state !== url.searchParams.get('state') || !url.searchParams.get('code')) {
       audit({ at: new Date().toISOString(), event: 'login_failed' });
@@ -100,7 +103,7 @@ export async function handleWeb(req, res, url, ctx) {
       }
       const token = signValue({ sub: String(claims.sub), mailboxes }, cfg.sessionSecret, SESSION_TTL);
       audit({ at: new Date().toISOString(), event: 'login', mailboxes: mailboxes.length });
-      return redirect(at('/'), { 'set-cookie': [clear, cookieHeader('pf_session', token, { maxAge: SESSION_TTL, secure })] });
+      return redirect(at('/'), { 'set-cookie': [clear, ck('postify_session', token, { maxAge: SESSION_TTL })] });
     } catch (err) {
       audit({ at: new Date().toISOString(), event: 'login_failed', name: err?.name ?? 'Error' });
       return failed(400);
@@ -108,7 +111,7 @@ export async function handleWeb(req, res, url, ctx) {
   }
 
   if (req.method === 'POST' && url.pathname === '/logout') {
-    return redirect(at('/'), { 'set-cookie': cookieHeader('pf_session', '', { maxAge: 0, secure }) });
+    return redirect(at('/'), { 'set-cookie': ck('postify_session', '', { maxAge: 0 }) });
   }
 
   if (req.method === 'GET' && url.pathname === '/push/key') {
