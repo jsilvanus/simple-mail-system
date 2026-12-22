@@ -104,6 +104,7 @@ export function webConfig(env) {
   const web = {
     web: false,
     publicUrl: '',
+    basePath: '',
     oidcIssuer: '',
     oidcClientId: '',
     oidcClientSecret: '',
@@ -122,9 +123,10 @@ export function webConfig(env) {
   if (!env.OIDC_ISSUER) return web;
   web.web = true;
   web.publicUrl = required(env, 'PUBLIC_URL').replace(/\/$/, '');
-  if (!/^https:\/\//.test(web.publicUrl) && !/^http:\/\/localhost(:\d+)?$/.test(web.publicUrl)) {
+  if (!/^https:\/\//.test(web.publicUrl) && !/^http:\/\/localhost(:\d+)?(\/[^?#]*)?$/.test(web.publicUrl)) {
     throw new Error('PUBLIC_URL must be https (http only for localhost)');
   }
+  web.basePath = new URL(web.publicUrl).pathname.replace(/\/$/, '');
   web.oidcIssuer = required(env, 'OIDC_ISSUER');
   web.oidcClientId = required(env, 'OIDC_CLIENT_ID');
   web.oidcClientSecret = env.OIDC_CLIENT_SECRET || '';
