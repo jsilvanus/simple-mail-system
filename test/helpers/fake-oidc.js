@@ -8,6 +8,7 @@ import * as jose from 'jose';
 
 export async function startFakeOidc({ clientId = 'postify-test', clientSecret = 'test-secret' } = {}) {
   const { publicKey, privateKey } = await jose.generateKeyPair('RS256');
+  const publicPem = await jose.exportSPKI(publicKey);
   const jwk = { ...(await jose.exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
   const codes = new Map();
   let base = '';
@@ -55,6 +56,20 @@ export async function startFakeOidc({ clientId = 'postify-test', clientSecret = 
       const code = randomBytes(16).toString('base64url');
       codes.set(code, { nonce, challenge, sub, groups });
       return code;
+    },
+    /** The public key in PEM, for attack tests (an HS256 token keyed with it). */
+    publicPem,
+    /**
+     * An RFC 9068 access token from this provider. Defaults: a client credentials token for the
+     * client `svc-mail` with scope mail:read, valid for five minutes. Override any claim or header;
+     * a claim set to undefined is left out. `key` defaults to this provider's signing key.
+     */
+    async signAccessToken({ claims = {}, header = {}, key = privateKey, audience = 'https://postify.test/mcp' } = {}) {
+      const nowS = Math.floor(Date.now() / 1000);
+      const payload = { iss: base, aud: audience, sub: 'svc-mail', client_id: 'svc-mail', scope: 'mail:read', iat: nowS, exp: nowS + 300, ...claims };
+      for (const k of Object.keys(payload)) if (payload[k] === undefined) delete payload[k];
+      const prot = { alg: 'RS256', kid: 'k1', typ: 'at+jwt', ...header };
+      return new jose.CompactSign(new TextEncoder().encode(JSON.stringify(payload))).setProtectedHeader(prot).sign(key);
     },
     close: () => new Promise((r) => server.close(r)),
   };

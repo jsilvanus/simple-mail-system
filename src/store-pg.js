@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS app_keys (
   created_at  timestamptz NOT NULL DEFAULT now(),
   revoked_at  timestamptz
 );
+CREATE TABLE IF NOT EXISTS app_clients (
+  client_id   text PRIMARY KEY,
+  tenant_id   text NOT NULL,
+  slug        text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'channels_tenant_pk') THEN
     ALTER TABLE channels DROP CONSTRAINT IF EXISTS channels_pkey;
@@ -281,6 +287,46 @@ export class PgStore {
       [hash],
     );
     return r.length ? { tenant: r[0].tenant_id, slug: r[0].slug, id: r[0].id } : null;
+  }
+
+  // --- app clients (access tokens from an identity provider) -------------------
+
+  /** A client id belongs to one app in one tenant. Linking again, to any app, is 'taken'. */
+  async appClientLink(tenant, slug, clientId) {
+    const app = await this.query(`SELECT 1 FROM apps WHERE tenant_id = $1 AND slug = $2`, [tenant, slug]);
+    if (!app.length) return 'not-found';
+    const r = await this.pool.query(
+      `INSERT INTO app_clients (client_id, tenant_id, slug) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [clientId, tenant, slug],
+    );
+    return r.rowCount === 1 ? 'ok' : 'taken';
+  }
+
+  async appClientUnlink(tenant, slug, clientId) {
+    const r = await this.pool.query(
+      `DELETE FROM app_clients WHERE client_id = $1 AND tenant_id = $2 AND slug = $3`,
+      [clientId, tenant, slug],
+    );
+    return r.rowCount === 1;
+  }
+
+  async appClientsFor(tenant, slug) {
+    const r = await this.query(
+      `SELECT client_id, created_at FROM app_clients WHERE tenant_id = $1 AND slug = $2 ORDER BY created_at, client_id`,
+      [tenant, slug],
+    );
+    return r.map((x) => ({ clientId: x.client_id, createdAt: new Date(x.created_at).toISOString() }));
+  }
+
+  /** @returns {Promise<{tenant: string, slug: string}|null>} the app of a linked client, if the app exists */
+  async appClientFind(clientId) {
+    const r = await this.query(
+      `SELECT c.tenant_id, c.slug FROM app_clients c
+       JOIN apps a ON a.tenant_id = c.tenant_id AND a.slug = c.slug
+       WHERE c.client_id = $1`,
+      [clientId],
+    );
+    return r.length ? { tenant: r[0].tenant_id, slug: r[0].slug } : null;
   }
 
   // --- attachment copies -------------------------------------------------------

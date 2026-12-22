@@ -157,3 +157,31 @@ test('pg: attachment copy state, stored bytes per tenant and retention keys', { 
   assert.equal(await store.storedBytes('other'), 0, 'a write for another tenant does not land');
   assert.ok((await store.expiredAttachmentKeys(30, new Date(), 'default')).includes(`default/${id}/0`));
 });
+
+test('pg: app clients link once across tenants, unlink only in their own tenant and app, and need a live app', { skip }, async () => {
+  const s = new PgStore({ connectionString: url, max: 2 });
+  const clean = () => s.pool.query('DELETE FROM app_clients; DELETE FROM app_keys; DELETE FROM apps;').catch(() => {});
+  try {
+    await clean();
+    assert.equal(await s.appAdd('default', 'pgapp', { name: 'P', forwardUrl: '', forwardSecretEnc: '' }), 'ok');
+    assert.equal(await s.appAdd('riihimaki', 'pgapp', { name: 'P', forwardUrl: '', forwardSecretEnc: '' }), 'ok');
+    assert.equal(await s.appClientLink('default', 'missing', 'pg-client'), 'not-found');
+    assert.equal(await s.appClientLink('default', 'pgapp', 'pg-client'), 'ok');
+    assert.equal(await s.appClientLink('default', 'pgapp', 'pg-client'), 'taken');
+    assert.equal(await s.appClientLink('riihimaki', 'pgapp', 'pg-client'), 'taken');
+    const listed = await s.appClientsFor('default', 'pgapp');
+    assert.deepEqual(listed.map((c) => c.clientId), ['pg-client']);
+    assert.match(listed[0].createdAt, /^\d{4}-\d{2}-\d{2}T/);
+    assert.deepEqual(await s.appClientFind('pg-client'), { tenant: 'default', slug: 'pgapp' });
+    assert.equal(await s.appClientUnlink('riihimaki', 'pgapp', 'pg-client'), false);
+    assert.equal(await s.appClientUnlink('default', 'other', 'pg-client'), false);
+    assert.equal(await s.appClientUnlink('default', 'pgapp', 'pg-client'), true);
+    assert.equal(await s.appClientFind('pg-client'), null);
+    assert.equal(await s.appClientLink('default', 'pgapp', 'pg-orphan'), 'ok');
+    await s.pool.query(`DELETE FROM apps WHERE tenant_id = 'default' AND slug = 'pgapp'`);
+    assert.equal(await s.appClientFind('pg-orphan'), null, 'a client of a missing app is not found');
+  } finally {
+    await clean();
+    await s.close();
+  }
+});

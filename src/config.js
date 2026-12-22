@@ -50,6 +50,8 @@ export function loadConfig(env = process.env) {
     // replaced) may manage apps in a tenant.
     appSecretKey: (env.APP_SECRET_KEY || '').trim(),
     appAdminGroup: (env.APP_ADMIN_GROUP || '').trim(),
+    // Apps may also call /mcp with an access token from an OpenID provider (off unless APP_TOKEN_AUDIENCE).
+    appTokens: appTokensConfig(env),
     // Object storage for attachment copies. Unset = downloads come from Brevo.
     s3: env.S3_BUCKET
       ? {
@@ -63,6 +65,34 @@ export function loadConfig(env = process.env) {
       : null,
     port: Number(env.PORT || 3000),
   };
+}
+
+/**
+ * APP_TOKEN_AUDIENCE: the resource an app's access token is issued for (recommended `<PUBLIC_URL>/mcp`).
+ * Unset = off (null). APP_TOKEN_ISSUER defaults to OIDC_ISSUER; APP_TOKEN_SCOPE is one scope, default mail:read.
+ * An ID token of the sign-in client must never fit, so the audience may not be OIDC_CLIENT_ID.
+ */
+export function appTokensConfig(env) {
+  const audience = (env.APP_TOKEN_AUDIENCE || '').trim();
+  if (!audience) return null;
+  const issuerRaw = (env.APP_TOKEN_ISSUER || env.OIDC_ISSUER || '').trim();
+  if (!issuerRaw) throw new Error('APP_TOKEN_ISSUER or OIDC_ISSUER is required when APP_TOKEN_AUDIENCE is set');
+  let issuerUrl;
+  try {
+    issuerUrl = new URL(issuerRaw);
+  } catch {
+    throw new Error('APP_TOKEN_ISSUER must be a URL');
+  }
+  const local = issuerUrl.hostname === 'localhost' || issuerUrl.hostname === '127.0.0.1';
+  if (issuerUrl.protocol !== 'https:' && !(local && issuerUrl.protocol === 'http:')) {
+    throw new Error('APP_TOKEN_ISSUER must be https (http only for localhost)');
+  }
+  const scope = env.APP_TOKEN_SCOPE === undefined || env.APP_TOKEN_SCOPE === '' ? 'mail:read' : env.APP_TOKEN_SCOPE.trim();
+  if (!scope || /\s/.test(scope)) throw new Error('APP_TOKEN_SCOPE must be one scope with no whitespace');
+  if (env.OIDC_CLIENT_ID && audience === env.OIDC_CLIENT_ID.trim()) {
+    throw new Error('APP_TOKEN_AUDIENCE must not be OIDC_CLIENT_ID (an ID token must never be accepted as an app token)');
+  }
+  return { issuer: issuerRaw.replace(/\/$/, ''), audience, scope };
 }
 
 function required(env, name) {

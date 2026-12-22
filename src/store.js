@@ -27,6 +27,8 @@ export class MemoryStore {
     this.apps = new Map();
     /** @type {Map<string, object>} key id -> app key (hash only) */
     this.appKeys = new Map();
+    /** @type {Map<string, object>} identity provider client id -> link to one app */
+    this.appClients = new Map();
   }
 
   // --- tenants -----------------------------------------------------------------
@@ -220,6 +222,36 @@ export class MemoryStore {
       if (k.hash === hash && !k.revokedAt && this.apps.has(`${k.tenant}\n${k.slug}`)) return { tenant: k.tenant, slug: k.slug, id: k.id };
     }
     return null;
+  }
+
+  // --- app clients (access tokens from an identity provider) -------------------
+
+  /** A client id belongs to one app in one tenant. Linking again, to any app, is 'taken'. */
+  async appClientLink(tenant, slug, clientId) {
+    if (!this.apps.has(`${tenant}\n${slug}`)) return 'not-found';
+    if (this.appClients.has(clientId)) return 'taken';
+    this.appClients.set(clientId, { clientId, tenant, slug, createdAt: new Date().toISOString() });
+    return 'ok';
+  }
+
+  async appClientUnlink(tenant, slug, clientId) {
+    const c = this.appClients.get(clientId);
+    if (!c || c.tenant !== tenant || c.slug !== slug) return false;
+    this.appClients.delete(clientId);
+    return true;
+  }
+
+  async appClientsFor(tenant, slug) {
+    return [...this.appClients.values()]
+      .filter((c) => c.tenant === tenant && c.slug === slug)
+      .map(({ clientId, createdAt }) => ({ clientId, createdAt }));
+  }
+
+  /** @returns {Promise<{tenant: string, slug: string}|null>} the app of a linked client, if the app exists */
+  async appClientFind(clientId) {
+    const c = this.appClients.get(clientId);
+    if (!c || !this.apps.has(`${c.tenant}\n${c.slug}`)) return null;
+    return { tenant: c.tenant, slug: c.slug };
   }
 
   // --- attachment copies -------------------------------------------------------

@@ -11,10 +11,14 @@ import { forwardMessage } from './forward.js';
 import { downloadAttachment, copyAttachment, readAttachment } from './attachments.js';
 import { handleWeb } from './web.js';
 import { decryptSecret, hashAppKey, secretKeyOf } from './apps.js';
+import { AppTokenError, createAppTokenVerifier } from './app-tokens.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_JSON = 16 * 1024;
 const NO_PUSH = { enabled: false, async newMail() {} };
+// A three-segment compact JWS (the signature may be empty, so alg none is refused by the verifier, not here).
+const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const MAX_JWT_LENGTH = 8192;
 
 /** Default audit sink: one JSON line per event. Never bodies or addresses. */
 export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit: e })}\n`);
@@ -22,7 +26,7 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 /**
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
-export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null, objects = null }) {
+export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null, objects = null, appTokenVerifier = cfg.appTokens ? createAppTokenVerifier(cfg.appTokens) : null }) {
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey, maxBytes: cfg.maxAttachmentBytes }) : null;
   const attachmentReader = { read: (att) => readAttachment({ att, objects, fetchAttachment }) };
   const appKey = secretKeyOf(cfg.appSecretKey);
@@ -41,6 +45,27 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
     if (!m) return null;
     const k = await store.appKeyFind(hashAppKey(m[1]));
     return k ? { id: `app:${k.slug}`, tenant: k.tenant, mailboxes: [k.slug], channel: undefined } : null;
+  };
+  // An app's client (identity provider, client credentials) reads only the app's mail, like an app key.
+  // The link is looked up on each request, so an unlink takes effect at once. Only a JWT-shaped bearer is tried.
+  const appClientToken = async (header) => {
+    if (!appTokenVerifier) return null;
+    const m = /^Bearer (\S+)$/.exec(typeof header === 'string' ? header : '');
+    if (!m || m[1].length > MAX_JWT_LENGTH || !JWT_SHAPE.test(m[1])) return null;
+    let clientId;
+    try {
+      ({ clientId } = await appTokenVerifier.verify(m[1]));
+    } catch (err) {
+      const reason = err instanceof AppTokenError && err.reason === 'unavailable' ? 'unavailable' : 'invalid';
+      audit({ at: new Date().toISOString(), event: 'app_token', result: 'refused', reason });
+      return { refused: reason };
+    }
+    const link = await store.appClientFind(clientId);
+    if (!link) {
+      audit({ at: new Date().toISOString(), event: 'app_token', result: 'refused', reason: 'unlinked', clientId });
+      return { refused: 'unlinked' };
+    }
+    return { token: { id: `client:${clientId}`, tenant: link.tenant, mailboxes: [link.slug], channel: undefined } };
   };
   // With object storage, each attachment of a visible copy is queued for copying (state 'pending').
   // Quarantined copies are never shown, so they are not copied.
@@ -185,7 +210,12 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (req.url === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
-        const token = authenticate(req.headers.authorization, cfg.mcpTokens) ?? (await appKeyToken(req.headers.authorization));
+        let token = authenticate(req.headers.authorization, cfg.mcpTokens) ?? (await appKeyToken(req.headers.authorization));
+        if (!token) {
+          const client = await appClientToken(req.headers.authorization);
+          if (client?.refused === 'unavailable') return send(res, 503, { error: 'temporarily unavailable' }, { 'Retry-After': '10' });
+          token = client?.token ?? null;
+        }
         if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
         const raw = await readBody(req);
         if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });
