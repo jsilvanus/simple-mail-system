@@ -8,6 +8,7 @@ import { normalizeItem } from './normalize.js';
 import { resolveMailboxes } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
+import { downloadAttachment } from './attachments.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 
@@ -17,7 +18,8 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 /**
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
-export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage }) {
+export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment }) {
+  const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey }) : null;
   const handleInbound = async (msg) => {
     const mailboxes = resolveMailboxes(msg.recipients, cfg);
     if (mailboxes.length === 0) {

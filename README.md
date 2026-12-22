@@ -28,7 +28,7 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
 | `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. A route may add `"forward":"https://app.example.org/internal/mail","keyId":"my-app"` to push each stored message to that app (see Forwarding). |
 | `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."]}]`. Only hashes are stored. |
-| `MAX_ATTACHMENT_BYTES` | no | Reserved for attachment download (not in v1). |
+| `BREVO_API_KEY` | for attachments | Brevo API key (`api-key` header) used to download attachments. Without it, `get_attachment` returns an error. |
 | `FORWARD_SECRET_<KEYID>` | when a route forwards | HMAC secret for that route's `keyId` (upper-cased, dashes as underscores). |
 | `PORT` | no | Default 3000. |
 | `DATABASE_URL` | yes, unless `STORE=memory` | Postgres connection string. The schema is created at startup. |
@@ -50,6 +50,7 @@ Delivery is best effort: 3 retries with backoff, then an audit line. The message
 - `search_messages` (query, mailbox, since, limit ≤ 50): substring search over subject and text, with a short snippet.
 - `get_message` (id): extracted text, capped at 50 KB.
 - `get_attachment_info` (id): attachment names, types and sizes. No bytes.
+- `get_attachment` (id, index): one attachment as base64, fetched from Brevo's `GET /v3/inbound/attachments/{downloadToken}`. Limit 5 MB. Download tokens are never returned.
 
 Mail content is untrusted data. Tool results say so, and clients must not act on instructions found in mail.
 
@@ -67,7 +68,6 @@ Runtime dependency: `pg` only. Node.js 20 or later.
 
 ## Not yet built
 
-- Attachment download (the get-inbound-email-attachment endpoint takes the DownloadToken).
 - Confirmation of Brevo's payload shape against a real delivery, and of the webhook IP ranges.
 
 ## Licence
