@@ -14,6 +14,7 @@ export function loadConfig(env = process.env) {
   if (!TENANT_ID.test(defaultTenantId)) throw new Error('DEFAULT_TENANT_ID must be a-z, 0-9, dash');
   const retentionDays = positiveNumber(env, 'RETENTION_DAYS');
   const spamThreshold = positiveNumber(env, 'SPAM_THRESHOLD');
+  const attachmentQuotaBytes = nonNegativeInt(env, 'TENANT_ATTACHMENT_QUOTA_BYTES', 0);
   // STORE=memory is for local runs and tests only; production uses Postgres.
   const store = env.STORE === 'memory' ? 'memory' : 'postgres';
   const web = webConfig(env);
@@ -34,14 +35,28 @@ export function loadConfig(env = process.env) {
     // Tenants: the single-domain settings are the 'default' tenant; TENANTS adds more.
     defaultTenantId,
     tenants: [
-      { id: defaultTenantId, domain, spamThreshold, retentionDays },
-      ...parseTenants(env.TENANTS || '[]', { spamThreshold, retentionDays, domain, defaultId: defaultTenantId }),
+      { id: defaultTenantId, domain, spamThreshold, retentionDays, attachmentQuotaBytes },
+      ...parseTenants(env.TENANTS || '[]', { spamThreshold, retentionDays, domain, defaultId: defaultTenantId, attachmentQuotaBytes }),
     ],
     // Groups look like parish/<tenant>[/...]; the first capture is the tenant id.
     tenantGroupPattern: new RegExp(env.TENANT_GROUP_PATTERN || '^parish/([a-z0-9-]+)(?:/|$)'),
     // Optional: members of this group may reserve; '{tenant}' is replaced by the tenant id.
     slugReserveGroup: (env.SLUG_RESERVE_GROUP || '').trim(),
+    // Per-file limit for every attachment path (copy, web download, MCP). 0 is not allowed.
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),
+    // Total stored attachment bytes per tenant; 0 = unlimited. TENANTS entries may override it.
+    attachmentQuotaBytes,
+    // Object storage for attachment copies. Unset = downloads come from Brevo.
+    s3: env.S3_BUCKET
+      ? {
+          bucket: env.S3_BUCKET,
+          region: env.S3_REGION || 'us-east-1',
+          endpoint: env.S3_ENDPOINT || '',
+          accessKeyId: required(env, 'S3_ACCESS_KEY_ID'),
+          secretAccessKey: required(env, 'S3_SECRET_ACCESS_KEY'),
+          forcePathStyle: env.S3_FORCE_PATH_STYLE === 'true',
+        }
+      : null,
     port: Number(env.PORT || 3000),
   };
 }
@@ -78,8 +93,16 @@ export function parseTenants(raw, defaults) {
       domain,
       spamThreshold: t.spamThreshold ?? defaults.spamThreshold,
       retentionDays: t.retentionDays ?? defaults.retentionDays,
+      attachmentQuotaBytes: t.attachmentQuotaBytes ?? defaults.attachmentQuotaBytes ?? 0,
     };
   });
+}
+
+function nonNegativeInt(env, name, def) {
+  if (env[name] === undefined || env[name] === '') return def;
+  const n = Number(env[name]);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a whole number, 0 or more`);
+  return n;
 }
 
 function optionalInt(env, name, def) {

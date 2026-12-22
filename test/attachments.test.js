@@ -36,7 +36,7 @@ test('MCP get_attachment: returns base64 for a message in scope, hides the token
   const store = new MemoryStore();
   store.insert({ id: '11111111-1111-4111-8111-111111111111', providerId: 'p', mailbox: 'example-lists', from: 'a', recipients: [], subject: 's', text: 't', markdown: '', attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 3, downloadToken: 'SECRET-TOKEN' }], receivedAt: new Date().toISOString(), quarantined: false });
   const token = { id: 't', sha256: sha('x'), mailboxes: ['example-lists'] };
-  const ctx = { token, store, audit() {}, fetchAttachment: async (t) => { assert.equal(t, 'SECRET-TOKEN'); return Buffer.from('PDF'); } };
+  const ctx = { token, store, audit() {}, attachments: { read: async (att) => { assert.equal(att.downloadToken, 'SECRET-TOKEN'); return Buffer.from('PDF'); } } };
   const out = await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_attachment', arguments: { id: '11111111-1111-4111-8111-111111111111', index: 0 } } }, ctx);
   const payload = JSON.parse(out.result.content[0].text);
   assert.equal(Buffer.from(payload.contentBase64, 'base64').toString(), 'PDF');

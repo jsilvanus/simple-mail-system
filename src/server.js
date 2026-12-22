@@ -7,6 +7,7 @@ import { PgStore } from './store-pg.js';
 import { createApp, stdoutAudit } from './app.js';
 import { createNotifier } from './push.js';
 import { prepareOidc } from './web.js';
+import { createObjectStore } from './objectstore.js';
 
 const cfg = loadConfig();
 const store = cfg.store === 'memory' ? new MemoryStore() : new PgStore({ connectionString: cfg.databaseUrl });
@@ -17,14 +18,25 @@ for (const tenant of cfg.tenants) await store.upsertTenant(tenant);
 
 const web = cfg.web ? await prepareOidc(cfg) : null;
 const notifier = createNotifier({ store, vapid: cfg.vapid });
-const app = createApp({ cfg, store, web, notifier });
+const objects = createObjectStore(cfg.s3);
+const app = createApp({ cfg, store, web, notifier, objects });
 
 // Retention per tenant, each with its own number of days.
 async function purge() {
   for (const tenant of cfg.tenants) {
     try {
+      // Object keys are read before the rows go; the copies are deleted after.
+      const keys = objects ? await store.expiredAttachmentKeys(tenant.retentionDays, new Date(), tenant.id) : [];
       const removed = await store.purgeExpired(tenant.retentionDays, new Date(), tenant.id);
-      stdoutAudit({ at: new Date().toISOString(), event: 'retention', tenant: tenant.id, removed });
+      let objectsFailed = 0;
+      for (const key of keys) {
+        try {
+          await objects.del(key);
+        } catch {
+          objectsFailed += 1;
+        }
+      }
+      stdoutAudit({ at: new Date().toISOString(), event: 'retention', tenant: tenant.id, removed, objects: keys.length - objectsFailed, objectsFailed });
     } catch (err) {
       stdoutAudit({ at: new Date().toISOString(), event: 'retention_error', tenant: tenant.id, name: err?.name ?? 'Error' });
     }

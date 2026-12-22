@@ -135,3 +135,25 @@ test('pg: tenants never see each other, dedupe is per tenant, slugs are per tena
     await s.close();
   }
 });
+
+test('pg: attachment copy state, stored bytes per tenant and retention keys', { skip }, async () => {
+  const id = randomUUID();
+  const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
+  const attachments = [
+    { name: 'a.pdf', contentType: 'application/pdf', size: 3, downloadToken: 'tok', state: 'pending' },
+    { name: 'b.pdf', contentType: 'application/pdf', size: 3, downloadToken: 'tok2', state: 'pending' },
+  ];
+  await store.insert(msg({ id, tenant: 'default', mailbox: 'pgcopy', providerId: 'pc1', attachments, receivedAt: old }));
+  await store.setAttachment(id, 'default', 0, { state: 'stored', key: `default/${id}/0`, storedBytes: 3, error: null });
+  await store.setAttachment(id, 'default', 1, { state: 'failed', error: 'quota' });
+  await store.setAttachment(id, 'other', 1, { state: 'stored', key: 'x', storedBytes: 99 });
+  const row = await store.get(id, ['pgcopy'], 'default');
+  assert.equal(row.attachments[0].state, 'stored');
+  assert.equal(row.attachments[0].key, `default/${id}/0`);
+  assert.equal(row.attachments[1].state, 'failed');
+  assert.equal(row.attachments[1].error, 'quota');
+  assert.equal(row.attachments[0].downloadToken, 'tok', 'the other fields are kept');
+  assert.ok((await store.storedBytes('default')) >= 3);
+  assert.equal(await store.storedBytes('other'), 0, 'a write for another tenant does not land');
+  assert.ok((await store.expiredAttachmentKeys(30, new Date(), 'default')).includes(`default/${id}/0`));
+});
