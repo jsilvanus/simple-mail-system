@@ -12,12 +12,12 @@ self.addEventListener('push', (event) => {
     self.registration.showNotification(data.title || 'Postify', {
       body: data.body || 'New mail',
       tag: 'postify-new-mail',
-      data: { url: '/' },
+      data: { url: self.registration.scope },
     }),
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow(event.notification.data?.url || '/'));
+  event.waitUntil(self.clients.openWindow(event.notification.data?.url || self.registration.scope));
 });

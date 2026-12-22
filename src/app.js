@@ -68,10 +68,20 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
     }
   };
 
+  const base = cfg.basePath || '';
   return createServer(async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/healthz') {
         return send(res, 200, { ok: true });
+      }
+      if (base) {
+        // The app lives under PUBLIC_URL's path (e.g. /postify). Anything outside it is 404.
+        const raw = req.url;
+        if (raw !== base && !raw.startsWith(`${base}/`) && !raw.startsWith(`${base}?`)) {
+          return send(res, 404, { error: 'not found' });
+        }
+        const rest = raw.slice(base.length);
+        req.url = rest === '' ? '/' : rest.startsWith('/') ? rest : `/${rest}`;
       }
       if (cfg.web && web) {
         const url = new URL(req.url, 'http://localhost');

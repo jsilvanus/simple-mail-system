@@ -66,3 +66,17 @@ test('pg: a database failure is a TransientError, so the webhook answers 429', {
     await broken.close();
   }
 });
+
+test('pg: first start on an empty database creates the schema, and a second start is harmless', { skip }, async () => {
+  const fresh = new PgStore({ connectionString: url, max: 1 });
+  try {
+    await fresh.pool.query('DROP TABLE IF EXISTS mail_messages, push_subscriptions');
+    await fresh.ensureSchema();
+    await fresh.ensureSchema();
+    assert.deepEqual(await fresh.list({ mailboxes: ['example-lists'], mailbox: 'example-lists', limit: 10 }), []);
+    assert.equal(await fresh.subscriptionsFor('example-lists').then((r) => r.length), 0);
+  } finally {
+    await fresh.close();
+    await store.ensureSchema();
+  }
+});

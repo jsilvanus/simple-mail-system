@@ -36,6 +36,10 @@ export function mailboxesForClaims(claims, cfg) {
  */
 export async function handleWeb(req, res, url, ctx) {
   const { cfg, store, web, notifier, readJson, audit } = ctx;
+  // Internal links and redirects carry PUBLIC_URL's path (e.g. /postify); the app sees paths without it.
+  const base = cfg.basePath || '';
+  const at = (p) => base + p;
+  const P = (opts) => page({ base, ...opts });
   const cookies = parseCookies(req.headers.cookie);
   const lang = langFrom(cookies.pf_lang);
   const send = (status, html, headers = {}) => {
@@ -53,7 +57,7 @@ export async function handleWeb(req, res, url, ctx) {
     res.end(JSON.stringify(obj));
     return true;
   };
-  const notFound = () => send(404, page({ title: t(lang, 'notFound'), lang, body: `<h1>${esc(t(lang, 'notFound'))}</h1>` }));
+  const notFound = () => send(404, P({ title: t(lang, 'notFound'), lang, body: `<h1>${esc(t(lang, 'notFound'))}</h1>` }));
   const secure = cfg.publicUrl.startsWith('https://');
   const session = readValue(cookies.pf_session, cfg.sessionSecret);
 
@@ -63,13 +67,13 @@ export async function handleWeb(req, res, url, ctx) {
     return serveFile(res, name, notFound);
   }
   if (req.method === 'GET' && url.pathname === '/sw.js') {
-    return serveFile(res, 'sw.js', notFound, { 'service-worker-allowed': '/' });
+    return serveFile(res, 'sw.js', notFound, { 'service-worker-allowed': `${base}/` });
   }
 
   if (req.method === 'GET' && url.pathname.startsWith('/lang/')) {
     const code = url.pathname.slice('/lang/'.length);
     if (!LANGS.includes(code)) return notFound();
-    return redirect('/', { 'set-cookie': cookieHeader('pf_lang', code, { maxAge: LANG_TTL, secure }) });
+    return redirect(at('/'), { 'set-cookie': cookieHeader('pf_lang', code, { maxAge: LANG_TTL, secure }) });
   }
 
   if (req.method === 'GET' && url.pathname === '/login') {
@@ -81,7 +85,7 @@ export async function handleWeb(req, res, url, ctx) {
   if (req.method === 'GET' && url.pathname === '/callback') {
     const clear = cookieHeader('pf_tx', '', { maxAge: 0, secure });
     const tx = readValue(cookies.pf_tx, cfg.sessionSecret);
-    const failed = (status, extra = {}) => send(status, page({ title: t(lang, 'signInFailed'), lang, body: `<h1>${esc(t(lang, 'signInFailed'))}</h1><p>${esc(t(lang, 'tryAgain'))}</p><p><a href="/login">${esc(t(lang, 'signIn'))}</a></p>` }), { 'set-cookie': clear, ...extra });
+    const failed = (status, extra = {}) => send(status, P({ title: t(lang, 'signInFailed'), lang, body: `<h1>${esc(t(lang, 'signInFailed'))}</h1><p>${esc(t(lang, 'tryAgain'))}</p><p><a href="${at('/login')}">${esc(t(lang, 'signIn'))}</a></p>` }), { 'set-cookie': clear, ...extra });
     if (url.searchParams.has('error') || !tx || tx.state !== url.searchParams.get('state') || !url.searchParams.get('code')) {
       audit({ at: new Date().toISOString(), event: 'login_failed' });
       return failed(400);
@@ -92,11 +96,11 @@ export async function handleWeb(req, res, url, ctx) {
       const mailboxes = mailboxesForClaims(claims, cfg);
       if (mailboxes.length === 0) {
         audit({ at: new Date().toISOString(), event: 'login_no_mailboxes' });
-        return send(403, page({ title: t(lang, 'noAccessTitle'), lang, body: `<h1>${esc(t(lang, 'noAccessTitle'))}</h1><p>${esc(t(lang, 'noAccessBody'))}</p>` }), { 'set-cookie': clear });
+        return send(403, P({ title: t(lang, 'noAccessTitle'), lang, body: `<h1>${esc(t(lang, 'noAccessTitle'))}</h1><p>${esc(t(lang, 'noAccessBody'))}</p>` }), { 'set-cookie': clear });
       }
       const token = signValue({ sub: String(claims.sub), mailboxes }, cfg.sessionSecret, SESSION_TTL);
       audit({ at: new Date().toISOString(), event: 'login', mailboxes: mailboxes.length });
-      return redirect('/', { 'set-cookie': [clear, cookieHeader('pf_session', token, { maxAge: SESSION_TTL, secure })] });
+      return redirect(at('/'), { 'set-cookie': [clear, cookieHeader('pf_session', token, { maxAge: SESSION_TTL, secure })] });
     } catch (err) {
       audit({ at: new Date().toISOString(), event: 'login_failed', name: err?.name ?? 'Error' });
       return failed(400);
@@ -104,7 +108,7 @@ export async function handleWeb(req, res, url, ctx) {
   }
 
   if (req.method === 'POST' && url.pathname === '/logout') {
-    return redirect('/', { 'set-cookie': cookieHeader('pf_session', '', { maxAge: 0, secure }) });
+    return redirect(at('/'), { 'set-cookie': cookieHeader('pf_session', '', { maxAge: 0, secure }) });
   }
 
   if (req.method === 'GET' && url.pathname === '/push/key') {
@@ -132,22 +136,22 @@ export async function handleWeb(req, res, url, ctx) {
 
   if (url.pathname === '/') {
     if (!session) {
-      return send(200, page({ title: t(lang, 'signIn'), lang, body: `<h1>${esc(t(lang, 'appName'))}</h1><p>${esc(t(lang, 'loginPrompt'))}</p><p><a class="button" href="/login">${esc(t(lang, 'signIn'))}</a></p>` }));
+      return send(200, P({ title: t(lang, 'signIn'), lang, body: `<h1>${esc(t(lang, 'appName'))}</h1><p>${esc(t(lang, 'loginPrompt'))}</p><p><a class="button" href="${at('/login')}">${esc(t(lang, 'signIn'))}</a></p>` }));
     }
     const rows = [];
     for (const m of session.mailboxes) {
       const count = (await store.list({ mailboxes: [m], mailbox: m, limit: 200 })).length;
-      rows.push(`<li><a href="/mailbox/${encodeURIComponent(m)}">${esc(m)}</a> <span class="muted">${esc(t(lang, 'messagesCount', count))}</span></li>`);
+      rows.push(`<li><a href="${at('/mailbox/' + encodeURIComponent(m))}">${esc(m)}</a> <span class="muted">${esc(t(lang, 'messagesCount', count))}</span></li>`);
     }
     const pushBox = notifier.enabled
       ? `<p><button type="button" id="push-enable" hidden data-done="${esc(t(lang, 'notificationsDone'))}" data-denied="${esc(t(lang, 'notificationsDenied'))}" data-unavailable="${esc(t(lang, 'notificationsUnavailable'))}" data-failed="${esc(t(lang, 'notificationsFailed'))}">${esc(t(lang, 'notificationsOn'))}</button> <span id="push-status" class="muted"></span></p>`
       : '';
-    return send(200, page({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
+    return send(200, P({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
   }
 
   if (!session) {
     if (url.pathname.startsWith('/mailbox/') || url.pathname.startsWith('/message/')) {
-      return redirect('/login');
+      return redirect(at('/login'));
     }
     return notFound();
   }
@@ -159,12 +163,12 @@ export async function handleWeb(req, res, url, ctx) {
     const items = q
       ? await store.search({ query: q, mailboxes: [name], mailbox: name, limit: 100 })
       : await store.list({ mailboxes: [name], mailbox: name, limit: 100 });
-    const rows = items.map((m) => `<tr><td><a href="/message/${esc(m.id)}">${esc(m.subject || t(lang, 'noSubject'))}</a></td><td>${esc(m.from)}</td><td>${esc(m.receivedAt.slice(0, 16).replace('T', ' '))}</td></tr>`).join('');
+    const rows = items.map((m) => `<tr><td><a href="${at('/message/' + esc(m.id))}">${esc(m.subject || t(lang, 'noSubject'))}</a></td><td>${esc(m.from)}</td><td>${esc(m.receivedAt.slice(0, 16).replace('T', ' '))}</td></tr>`).join('');
     const body = `<h1>${esc(name)}</h1>
-<form method="get" action="/mailbox/${encodeURIComponent(name)}" class="search"><input type="search" name="q" value="${esc(q)}" placeholder="${esc(t(lang, 'searchPlaceholder'))}" maxlength="200"><button type="submit">${esc(t(lang, 'search'))}</button></form>
+<form method="get" action="${at('/mailbox/' + encodeURIComponent(name))}" class="search"><input type="search" name="q" value="${esc(q)}" placeholder="${esc(t(lang, 'searchPlaceholder'))}" maxlength="200"><button type="submit">${esc(t(lang, 'search'))}</button></form>
 <table><thead><tr><th>${esc(t(lang, 'subject'))}</th><th>${esc(t(lang, 'from'))}</th><th>${esc(t(lang, 'received'))}</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="muted">${esc(t(lang, 'noMessages'))}</td></tr>`}</tbody></table>
-<p><a href="/">${esc(t(lang, 'allMailboxes'))}</a></p>`;
-    return send(200, page({ title: name, lang, user: true, body }));
+<p><a href="${at('/')}">${esc(t(lang, 'allMailboxes'))}</a></p>`;
+    return send(200, P({ title: name, lang, user: true, body }));
   }
 
   if (url.pathname.startsWith('/message/')) {
@@ -181,8 +185,8 @@ export async function handleWeb(req, res, url, ctx) {
 ${atts}
 <pre class="body">${esc(text)}</pre>
 </article>
-<p>${esc(t(lang, 'back'))} <a href="/mailbox/${encodeURIComponent(m.mailbox)}">${esc(m.mailbox)}</a></p>`;
-    return send(200, page({ title: m.subject || t(lang, 'noSubject'), lang, user: true, body }));
+<p>${esc(t(lang, 'back'))} <a href="${at('/mailbox/' + encodeURIComponent(m.mailbox))}">${esc(m.mailbox)}</a></p>`;
+    return send(200, P({ title: m.subject || t(lang, 'noSubject'), lang, user: true, body }));
   }
 
   return notFound();
