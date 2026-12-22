@@ -12,7 +12,7 @@ export function loadConfig(env = process.env) {
     domain,
     retentionDays,
     spamThreshold,
-    brevoWebhookToken: env.BREVO_WEBHOOK_TOKEN || '',
+    brevoWebhookToken: required(env, 'BREVO_WEBHOOK_TOKEN'),
     routes: parseRoutes(env.MAIL_ROUTES || '[]'),
     mcpTokens: parseTokens(env.MCP_TOKENS || '[]'),
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),

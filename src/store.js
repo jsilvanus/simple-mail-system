@@ -1,39 +1,32 @@
 // Message store interface and an in-memory implementation.
-// A Postgres implementation with the same methods replaces this in deployment; the
-// behaviour (idempotent insert on id, mailbox filter, retention purge) is the contract.
-
-export class TransientError extends Error {
-  constructor(message) {
-    super(message);
-    this.transient = true;
-  }
-}
+// A Postgres store with the same methods replaces this in deployment. The contract:
+// - insert is idempotent per (mailbox, providerId), so a Brevo resend or a second route
+//   for the same mail does not duplicate a copy in the same mailbox;
+// - quarantined is written with the message, in the same insert;
+// - reads never return quarantined messages, or messages outside the given mailboxes;
+// - retention purges every message older than retentionDays.
 
 export class MemoryStore {
   constructor() {
     /** @type {Map<string, any>} */
     this.messages = new Map();
+    /** @type {Map<string, string>} "mailbox\nproviderId" -> message id */
+    this.index = new Map();
   }
 
   /**
-   * Idempotent on msg.id. Brevo can resend the same message after a timeout.
-   * @param {any} msg  normalized message with `mailbox` and `spamScore`
+   * @param {any} msg  normalized message, with `mailbox`, `providerId`, `quarantined`
    * @returns {'stored'|'duplicate'}
    */
   insert(msg) {
-    if (this.messages.has(msg.id)) return 'duplicate';
-    this.messages.set(msg.id, { ...msg, quarantined: false });
+    const key = `${msg.mailbox}\n${msg.providerId}`;
+    if (this.index.has(key)) return 'duplicate';
+    this.messages.set(msg.id, { ...msg });
+    this.index.set(key, msg.id);
     return 'stored';
   }
 
-  /** Quarantine is set by the caller when spam score is over the threshold. */
-  setQuarantined(id, value) {
-    const m = this.messages.get(id);
-    if (m) m.quarantined = value;
-  }
-
   /**
-   * Readable messages for the given mailboxes only. Quarantined messages are hidden.
    * @param {{ mailboxes: string[], mailbox?: string, since?: string, limit: number }} q
    */
   list({ mailboxes, mailbox, since, limit }) {
@@ -47,15 +40,15 @@ export class MemoryStore {
       .slice(0, limit);
   }
 
-  /** Case-insensitive substring search over subject and text. */
+  /** Case-insensitive substring search over subject, plain text and markdown. */
   search({ query, mailboxes, mailbox, since, limit }) {
     const q = query.toLowerCase();
     return this.list({ mailboxes, mailbox, since, limit: Infinity })
-      .filter((m) => `${m.subject}\n${m.text}`.toLowerCase().includes(q))
+      .filter((m) => `${m.subject}\n${m.text || m.markdown}`.toLowerCase().includes(q))
       .slice(0, limit);
   }
 
-  /** @returns {any|null} only if the message's mailbox is in `mailboxes` and not quarantined */
+  /** @returns {any|null} */
   get(id, mailboxes) {
     const m = this.messages.get(id);
     if (!m || m.quarantined || !mailboxes.includes(m.mailbox)) return null;
@@ -63,19 +56,16 @@ export class MemoryStore {
   }
 
   /**
-   * Retention: drop messages older than their mailbox's retention window.
-   * @param {Record<string, number>} retentionDaysByMailbox
-   * @param {Date} now
+   * Retention: drop every message received more than `retentionDays` ago.
    * @returns {number} removed count
    */
-  purgeExpired(retentionDaysByMailbox, now = new Date()) {
+  purgeExpired(retentionDays, now = new Date()) {
+    const cutoff = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
     let removed = 0;
     for (const [id, m] of this.messages) {
-      const days = retentionDaysByMailbox[m.mailbox];
-      if (days === undefined) continue;
-      const cutoff = now.getTime() - days * 24 * 60 * 60 * 1000;
       if (Date.parse(m.receivedAt) < cutoff) {
         this.messages.delete(id);
+        this.index.delete(`${m.mailbox}\n${m.providerId}`);
         removed += 1;
       }
     }

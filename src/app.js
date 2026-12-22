@@ -2,28 +2,34 @@
 // Uses node:http only, so there are no runtime dependencies.
 
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { checkBearer, handleWebhook } from './brevo.js';
 import { normalizeItem } from './normalize.js';
-import { resolveMailbox } from './routing.js';
+import { resolveMailboxes } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 
-/** Default audit sink: one JSON line per event, never bodies or addresses. */
+/** Default audit sink: one JSON line per event. Never bodies or addresses. */
 export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit: e })}\n`);
 
 /**
- * @param {{ cfg: any, store: any, audit?: (e: object) => void, now?: () => Date }} deps
+ * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
 export function createApp({ cfg, store, audit = stdoutAudit }) {
   const handleInbound = (msg) => {
-    const mailbox = msg.to.map((a) => resolveMailbox(a, cfg)).find(Boolean);
-    if (!mailbox) return { status: 'dropped' };
+    const mailboxes = resolveMailboxes(msg.recipients, cfg);
+    if (mailboxes.length === 0) {
+      audit({ at: new Date().toISOString(), event: 'inbound', result: 'dropped' });
+      return { status: 'dropped' };
+    }
     const quarantined = msg.spamScore !== null && msg.spamScore > cfg.spamThreshold;
-    const result = store.insert({ ...msg, mailbox });
-    if (result === 'stored' && quarantined) store.setQuarantined(msg.id, true);
-    audit({ at: new Date().toISOString(), event: 'inbound', mailbox, messageId: msg.id, result, quarantined });
-    return { status: result };
+    const results = mailboxes.map((mailbox) =>
+      // Each copy gets its own server id; the dedupe key is (mailbox, providerId).
+      store.insert({ ...msg, id: randomUUID(), mailbox, quarantined }),
+    );
+    audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: mailboxes.length, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
+    return { status: results.includes('stored') ? 'stored' : 'duplicate' };
   };
 
   return createServer(async (req, res) => {
@@ -31,29 +37,28 @@ export function createApp({ cfg, store, audit = stdoutAudit }) {
       if (req.method === 'GET' && req.url === '/healthz') {
         return send(res, 200, { ok: true });
       }
-      if (req.method === 'POST' && req.url === '/brevo/inbound') {
+      if (req.url === '/brevo/inbound') {
+        if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
         if (!checkBearer(req.headers.authorization, cfg.brevoWebhookToken)) {
           return send(res, 401, { error: 'unauthorized' });
         }
         const raw = await readBody(req);
-        if (raw === null) return send(res, 413, { error: 'body too large' });
+        if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });
         let body;
         try {
           body = JSON.parse(raw);
         } catch {
           return send(res, 400, { error: 'invalid JSON' });
         }
-        const out = handleWebhook(body, normalizeItem, handleInbound);
+        const out = handleWebhook(body, normalizeItem, handleInbound, audit);
         return send(res, out.status, out.body);
       }
-      if (req.method === 'POST' && req.url === '/mcp') {
+      if (req.url === '/mcp') {
+        if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
         const token = authenticate(req.headers.authorization, cfg.mcpTokens);
-        if (!token) {
-          res.setHeader('WWW-Authenticate', 'Bearer');
-          return send(res, 401, { error: 'unauthorized' });
-        }
+        if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
         const raw = await readBody(req);
-        if (raw === null) return send(res, 413, { error: 'body too large' });
+        if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });
         let body;
         try {
           body = JSON.parse(raw);
@@ -69,32 +74,36 @@ export function createApp({ cfg, store, audit = stdoutAudit }) {
       }
       send(res, 404, { error: 'not found' });
     } catch (err) {
-      // Never 5xx to Brevo; log the error type only, not the payload.
       audit({ at: new Date().toISOString(), event: 'error', name: err?.name ?? 'Error' });
+      // Brevo gets 429 (retried), never 5xx (discarded). Other callers get 500.
+      if (req.url === '/brevo/inbound') return send(res, 429, { error: 'temporarily unavailable' });
       send(res, 500, { error: 'internal' });
     }
   });
 }
 
-function send(res, status, body) {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers });
   res.end(JSON.stringify(body));
 }
 
+/** Resolves null when the body exceeds the limit. The rest is drained without buffering. */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
+      if (tooLarge) return;
       size += c.length;
       if (size > MAX_BODY) {
-        req.destroy();
-        resolve(null);
+        tooLarge = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(tooLarge ? null : Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }

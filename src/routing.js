@@ -1,10 +1,10 @@
-// Maps a recipient address on the configured domain to a mailbox.
-// Unknown recipients are dropped (the caller answers 2xx; see brevo.js).
+// Maps recipient addresses on the configured domain to mailboxes. A message is stored
+// once per distinct mailbox it routes to. Unknown recipients are ignored.
 
 /**
  * @param {string} address  lower-case recipient address
  * @param {{ domain: string, routes: { local: string, mailbox: string }[] }} cfg
- * @returns {string|null} mailbox name, or null when no route matches
+ * @returns {string|null}
  */
 export function resolveMailbox(address, cfg) {
   const at = address.lastIndexOf('@');
@@ -14,4 +14,13 @@ export function resolveMailbox(address, cfg) {
   if (domain !== cfg.domain) return null;
   const route = cfg.routes.find((r) => r.local === local);
   return route ? route.mailbox : null;
+}
+
+/**
+ * @param {string[]} recipients
+ * @param {{ domain: string, routes: any[] }} cfg
+ * @returns {string[]} distinct mailboxes
+ */
+export function resolveMailboxes(recipients, cfg) {
+  return [...new Set(recipients.map((a) => resolveMailbox(a, cfg)).filter(Boolean))];
 }

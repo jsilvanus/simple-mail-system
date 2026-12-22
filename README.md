@@ -14,8 +14,8 @@ Status: first working version (receiver, routing, retention, read-only MCP). Not
 
 Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx discards it for good. So:
 - A stored or duplicate message answers 200. Storing is idempotent on the Brevo `MessageId`.
-- A transient storage failure answers 429, so Brevo retries.
-- A bad body answers 400 (never retried, by design). Wrong or missing bearer token answers 401.
+- Any transient storage failure, on any item, answers 429, so Brevo retries. Stored items are idempotent, so the resend is safe.
+- A bad item is counted as rejected and the rest of the batch is still stored. A bad body answers 400. A wrong or missing bearer token answers 401.
 - The service never answers 5xx to Brevo.
 
 ## Configuration (environment)
@@ -25,7 +25,7 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `MAIL_DOMAIN` | yes | Receiving domain or subdomain, e.g. `posti.example.org`. Set in deployment. |
 | `RETENTION_DAYS` | yes | Days a message is kept, applied to every mailbox that has a route. |
 | `SPAM_THRESHOLD` | yes | Spam score above which a message is quarantined. |
-| `BREVO_WEBHOOK_TOKEN` | yes in production | Bearer token Brevo sends with each webhook. Without it, every inbound call gets 401. |
+| `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
 | `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. |
 | `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."]}]`. Only hashes are stored. |
 | `MAX_ATTACHMENT_BYTES` | no | Reserved for attachment download (not in v1). |
