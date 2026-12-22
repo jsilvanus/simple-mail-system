@@ -2,7 +2,7 @@
 
 A generic service that receives incoming email through webhooks and lets tools and agents read it through an MCP server. The first supported provider is Brevo inbound parsing.
 
-Status: first working version (receiver, routing, retention, read-only MCP). Not deployed. Storage is an in-memory store; a Postgres store with the same interface is the next step for deployment.
+Status: receiver, routing, retention, signed forwarding and read-only MCP are built. Storage is Postgres (`src/store-pg.js`); the in-memory store is for tests and local runs only (`STORE=memory`). Not deployed.
 
 ## How it works
 
@@ -31,6 +31,8 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `MAX_ATTACHMENT_BYTES` | no | Reserved for attachment download (not in v1). |
 | `FORWARD_SECRET_<KEYID>` | when a route forwards | HMAC secret for that route's `keyId` (upper-cased, dashes as underscores). |
 | `PORT` | no | Default 3000. |
+| `DATABASE_URL` | yes, unless `STORE=memory` | Postgres connection string. The schema is created at startup. |
+| `STORE` | no | `postgres` (default) or `memory`. |
 
 There are no committed defaults for the domain, retention or spam threshold.
 
@@ -56,16 +58,16 @@ Audit: each tool call and inbound message is logged as one JSON line with the to
 ## Development
 
 ```sh
-npm test      # node:test, no dependencies
+npm test      # node:test; Postgres tests run when DATABASE_URL is set
+npm ci        # installs pg
 npm start     # needs the environment above
 ```
 
-No runtime dependencies: Node.js 20 or later, built-in modules only.
+Runtime dependency: `pg` only. Node.js 20 or later.
 
 ## Not yet built
 
-- Attachment download.
-- Postgres store (durable forwarding retry queue depends on it).
+- Attachment download (the get-inbound-email-attachment endpoint takes the DownloadToken).
 - Confirmation of Brevo's payload shape against a real delivery, and of the webhook IP ranges.
 
 ## Licence

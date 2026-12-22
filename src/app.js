@@ -18,17 +18,18 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
 export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage }) {
-  const handleInbound = (msg) => {
+  const handleInbound = async (msg) => {
     const mailboxes = resolveMailboxes(msg.recipients, cfg);
     if (mailboxes.length === 0) {
       audit({ at: new Date().toISOString(), event: 'inbound', result: 'dropped' });
       return { status: 'dropped' };
     }
     const quarantined = msg.spamScore !== null && msg.spamScore > cfg.spamThreshold;
-    const results = mailboxes.map((mailbox) => {
+    const results = [];
+    for (const mailbox of mailboxes) {
       // Each copy gets its own server id; the dedupe key is (mailbox, providerId).
       const id = randomUUID();
-      const result = store.insert({ ...msg, id, mailbox, quarantined });
+      const result = await store.insert({ ...msg, id, mailbox, quarantined });
       const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
       if (result === 'stored' && route && !quarantined) {
         // Fire and forget: the message is already stored, so Brevo gets its 200 now.
@@ -42,8 +43,8 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
           )
           .catch(() => {});
       }
-      return result;
-    });
+      results.push(result);
+    }
     audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: mailboxes.length, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
     return { status: results.includes('stored') ? 'stored' : 'duplicate' };
   };
@@ -66,7 +67,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         } catch {
           return send(res, 400, { error: 'invalid JSON' });
         }
-        const out = handleWebhook(body, normalizeItem, handleInbound, audit);
+        const out = await handleWebhook(body, normalizeItem, handleInbound, audit);
         return send(res, out.status, out.body);
       }
       if (req.url === '/mcp') {
@@ -81,7 +82,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         } catch {
           return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         }
-        const out = handleRpc(body, { token, store, audit });
+        const out = await handleRpc(body, { token, store, audit });
         if (out === null || (Array.isArray(out) && out.length === 0)) {
           res.writeHead(202);
           return res.end();

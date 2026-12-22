@@ -1,0 +1,142 @@
+// Postgres message store. Same contract as MemoryStore (see store.js), durable across restarts.
+// Dedupe: unique (mailbox, provider_id), so a Brevo resend is a no-op.
+// Any database error is rethrown as TransientError, so the webhook answers 429 and Brevo retries.
+
+import pg from 'pg';
+import { TransientError } from './errors.js';
+
+export const SCHEMA = `
+CREATE TABLE IF NOT EXISTS mail_messages (
+  id            uuid PRIMARY KEY,
+  mailbox       text NOT NULL,
+  provider_id   text NOT NULL,
+  from_addr     text NOT NULL,
+  recipients    text[] NOT NULL,
+  subject       text NOT NULL,
+  text_body     text NOT NULL,
+  markdown_body text NOT NULL,
+  spam_score    double precision,
+  quarantined   boolean NOT NULL,
+  received_at   timestamptz NOT NULL,
+  sent_at       text,
+  attachments   jsonb NOT NULL,
+  UNIQUE (mailbox, provider_id)
+);
+CREATE INDEX IF NOT EXISTS mail_messages_mailbox_received ON mail_messages (mailbox, received_at DESC);
+`;
+
+const COLUMNS = `id, mailbox, provider_id, from_addr, recipients, subject, text_body, markdown_body,
+  spam_score, quarantined, received_at, sent_at, attachments`;
+
+export class PgStore {
+  /** @param {{ connectionString: string, max?: number }} opts */
+  constructor({ connectionString, max = 5 }) {
+    this.pool = new pg.Pool({ connectionString, max });
+  }
+
+  async ensureSchema() {
+    await this.pool.query(SCHEMA);
+  }
+
+  /** @returns {Promise<'stored'|'duplicate'>} */
+  async insert(msg) {
+    try {
+      const r = await this.pool.query(
+        `INSERT INTO mail_messages (${COLUMNS})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (mailbox, provider_id) DO NOTHING
+         RETURNING id`,
+        [msg.id, msg.mailbox, msg.providerId, msg.from, msg.recipients, msg.subject, msg.text,
+          msg.markdown, msg.spamScore, msg.quarantined, msg.receivedAt, msg.sentAt, JSON.stringify(msg.attachments)],
+      );
+      return r.rowCount === 1 ? 'stored' : 'duplicate';
+    } catch (err) {
+      throw new TransientError(`insert failed: ${err?.code ?? err?.name ?? 'error'}`);
+    }
+  }
+
+  async list({ mailboxes, mailbox, since, limit }) {
+    const r = await this.query(
+      `SELECT ${COLUMNS} FROM mail_messages
+       WHERE mailbox = ANY($1::text[])
+         AND ($2::text IS NULL OR mailbox = $2)
+         AND NOT quarantined
+         AND ($3::timestamptz IS NULL OR received_at >= $3)
+       ORDER BY received_at DESC
+       LIMIT $4`,
+      [mailboxes, mailbox ?? null, since ?? null, limit],
+    );
+    return r.map(rowToMessage);
+  }
+
+  async search({ query, mailboxes, mailbox, since, limit }) {
+    const r = await this.query(
+      `SELECT ${COLUMNS} FROM mail_messages
+       WHERE mailbox = ANY($1::text[])
+         AND ($2::text IS NULL OR mailbox = $2)
+         AND NOT quarantined
+         AND ($3::timestamptz IS NULL OR received_at >= $3)
+         AND strpos(lower(subject || E'\\n' || coalesce(nullif(text_body, ''), markdown_body)), lower($4)) > 0
+       ORDER BY received_at DESC
+       LIMIT $5`,
+      [mailboxes, mailbox ?? null, since ?? null, query, limit],
+    );
+    return r.map(rowToMessage);
+  }
+
+  /** @returns {Promise<object|null>} */
+  async get(id, mailboxes) {
+    const r = await this.query(
+      `SELECT ${COLUMNS} FROM mail_messages
+       WHERE id = $1 AND mailbox = ANY($2::text[]) AND NOT quarantined`,
+      [id, mailboxes],
+    );
+    return r.length ? rowToMessage(r[0]) : null;
+  }
+
+  /** Retention: delete every message received more than `retentionDays` ago. */
+  async purgeExpired(retentionDays) {
+    try {
+      const r = await this.pool.query(
+        `DELETE FROM mail_messages
+         WHERE received_at < now() - ($1::double precision * interval '1 day')`,
+        [retentionDays],
+      );
+      return r.rowCount;
+    } catch (err) {
+      throw new TransientError(`purge failed: ${err?.code ?? err?.name ?? 'error'}`);
+    }
+  }
+
+  async close() {
+    await this.pool.end();
+  }
+
+  async query(sql, params) {
+    try {
+      const r = await this.pool.query(sql, params);
+      return r.rows;
+    } catch (err) {
+      throw new TransientError(`query failed: ${err?.code ?? err?.name ?? 'error'}`);
+    }
+  }
+}
+
+/** Row to the same shape MemoryStore returns. */
+export function rowToMessage(row) {
+  return {
+    id: row.id,
+    mailbox: row.mailbox,
+    providerId: row.provider_id,
+    from: row.from_addr,
+    recipients: row.recipients,
+    subject: row.subject,
+    text: row.text_body,
+    markdown: row.markdown_body,
+    spamScore: row.spam_score,
+    quarantined: row.quarantined,
+    receivedAt: new Date(row.received_at).toISOString(),
+    sentAt: row.sent_at,
+    attachments: row.attachments,
+  };
+}

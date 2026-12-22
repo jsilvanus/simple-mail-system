@@ -5,6 +5,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 
 export const PROTOCOL_VERSION = '2025-06-18';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26'];
 const MAX_BATCH = 20;
 const TEXT_CAP = 50 * 1024;
@@ -80,10 +81,11 @@ const TOOLS = [
  * @param {{ token: any, store: any, audit: (e: object) => void }} ctx
  * @returns {object|null} response, or null for notifications
  */
-export function handleRpc(body, ctx) {
+export async function handleRpc(body, ctx) {
   if (Array.isArray(body)) {
     if (body.length > MAX_BATCH) return rpcError(null, -32600, 'Batch too large');
-    return body.map((r) => handleRpc(r, ctx)).filter((r) => r !== null);
+    const answers = await Promise.all(body.map((r) => handleRpc(r, ctx)));
+    return answers.filter((r) => r !== null);
   }
   if (!body || typeof body !== 'object' || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
     return rpcError(body?.id ?? null, -32600, 'Invalid Request');
@@ -105,7 +107,7 @@ export function handleRpc(body, ctx) {
       case 'tools/list':
         return ok(id, { tools: TOOLS });
       case 'tools/call':
-        return ok(id, callTool(body.params ?? {}, ctx));
+        return ok(id, await callTool(body.params ?? {}, ctx));
       default:
         return rpcError(id, -32601, 'Method not found');
     }
@@ -115,7 +117,7 @@ export function handleRpc(body, ctx) {
   }
 }
 
-function callTool(params, ctx) {
+async function callTool(params, ctx) {
   const name = params.name;
   const args = params.arguments ?? {};
   const { token, store, audit } = ctx;
@@ -134,19 +136,19 @@ function callTool(params, ctx) {
   const record = (tool, extra = {}) => audit({ at: new Date().toISOString(), tokenId: token.id, tool, ...extra });
 
   if (name === 'list_messages') {
-    const items = mailbox === '__none__' ? [] : store.list({ mailboxes, mailbox, since, limit: limitOf(100, 20) });
+    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, since, limit: limitOf(100, 20) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map(summary) }));
   }
   if (name === 'search_messages') {
     if (typeof args.query !== 'string' || !args.query) return text('query is required', true);
-    const items = mailbox === '__none__' ? [] : store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, since, limit: limitOf(50, 10) });
+    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, since, limit: limitOf(50, 10) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...summary(m), snippet: snippet(m.text || m.markdown) })) }));
   }
   if (name === 'get_message' || name === 'get_attachment_info') {
     if (typeof args.id !== 'string') return text('id is required', true);
-    const m = store.get(args.id, mailboxes);
+    const m = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
     record(name, { ids: m ? [m.id] : [] });
     if (!m) return text(JSON.stringify({ found: false }));
     if (name === 'get_attachment_info') {

@@ -8,7 +8,11 @@ export function loadConfig(env = process.env) {
   const domain = required(env, 'MAIL_DOMAIN').toLowerCase();
   const retentionDays = positiveNumber(env, 'RETENTION_DAYS');
   const spamThreshold = positiveNumber(env, 'SPAM_THRESHOLD');
+  // STORE=memory is for local runs and tests only; production uses Postgres.
+  const store = env.STORE === 'memory' ? 'memory' : 'postgres';
   return {
+    store,
+    databaseUrl: store === 'postgres' ? required(env, 'DATABASE_URL') : null,
     domain,
     retentionDays,
     spamThreshold,

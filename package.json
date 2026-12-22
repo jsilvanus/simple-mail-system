@@ -12,6 +12,8 @@
     "start": "node src/server.js",
     "test": "node --test test/*.test.js"
   },
-  "dependencies": {},
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
   "private": true
 }

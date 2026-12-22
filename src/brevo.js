@@ -25,28 +25,28 @@ export function checkBearer(header, expected) {
  * @param {(e: object) => void} audit
  * @returns {{ status: number, body: object }}
  */
-export function handleWebhook(body, normalize, handle, audit = () => {}) {
+export async function handleWebhook(body, normalize, handle, audit = () => {}) {
   if (!body || !Array.isArray(body.items)) {
     return { status: 400, body: { error: 'expected { items: [...] }' } };
   }
   const counts = { stored: 0, duplicate: 0, dropped: 0, rejected: 0 };
   let transient = 0;
-  body.items.forEach((item, index) => {
+  for (const [index, item] of body.items.entries()) {
     let msg;
     try {
       msg = normalize(item);
     } catch (err) {
       counts.rejected += 1;
       audit({ at: new Date().toISOString(), event: 'reject', index, reason: err instanceof PermanentError ? 'invalid item' : 'normalize error' });
-      return;
+      continue;
     }
     try {
-      counts[handle(msg).status] += 1;
+      counts[(await handle(msg)).status] += 1;
     } catch (err) {
       transient += 1;
       audit({ at: new Date().toISOString(), event: 'transient', index, name: err?.name ?? 'Error' });
     }
-  });
+  }
   if (transient > 0) {
     return { status: 429, body: { error: 'temporarily unavailable', ...counts } };
   }
