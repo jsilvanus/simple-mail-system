@@ -1,0 +1,17 @@
+{
+  "name": "simple-mail-system",
+  "version": "0.1.0",
+  "description": "Receives inbound email through provider webhooks (Brevo first) and exposes an MCP server for reading it.",
+  "type": "module",
+  "license": "EUPL-1.2",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {},
+  "private": true
+}
