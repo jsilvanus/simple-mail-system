@@ -47,30 +47,45 @@ export function slugProblem(slug, cfg) {
   return null;
 }
 
+/** The tenants of this installation; without a configured list, the single MAIL_DOMAIN tenant. */
+export function tenantsOf(cfg) {
+  return cfg.tenants ?? [{ id: cfg.defaultTenantId ?? 'default', domain: cfg.domain, spamThreshold: cfg.spamThreshold, retentionDays: cfg.retentionDays }];
+}
+
 /**
+ * Splits recipients by tenant: the recipient's domain decides the tenant. Shared routes
+ * (MAIL_ROUTES) belong to the MAIL_DOMAIN tenant only.
  * @param {string[]} recipients lower-case addresses
- * @param {{ domain: string, routes: any[] }} cfg
- * @param {{ slugOwner: (slug: string) => Promise<string|null> }} store
- * @returns {Promise<{ shared: string[], personal: Map<string, {channel: string|null}[]> }>}
+ * @param {{ routes: any[] }} cfg
+ * @param {{ slugOwner: (slug: string, tenant: string) => Promise<string|null> }} store
+ * @returns {Promise<Map<string, { tenant: object, shared: Set<string>, personal: Map<string, {channel: string|null}[]> }>>}
  */
 export async function resolveTargets(recipients, cfg, store) {
-  const shared = new Set();
-  const personal = new Map();
+  const tenants = tenantsOf(cfg);
+  const byTenant = new Map();
   for (const addr of recipients) {
-    const parts = splitRecipient(addr, cfg.domain);
+    const at = addr.lastIndexOf('@');
+    if (at < 1) continue;
+    const tenant = tenants.find((x) => x.domain === addr.slice(at + 1));
+    if (!tenant) continue;
+    const parts = splitRecipient(addr, tenant.domain);
     if (!parts) continue;
-    const route = cfg.routes.find((r) => r.local === parts.local);
+    if (!byTenant.has(tenant.id)) byTenant.set(tenant.id, { tenant, shared: new Set(), personal: new Map() });
+    const target = byTenant.get(tenant.id);
+    const route = tenant.id === (cfg.defaultTenantId ?? 'default') ? cfg.routes.find((r) => r.local === parts.local) : undefined;
     if (route) {
-      shared.add(route.mailbox);
+      target.shared.add(route.mailbox);
       continue;
     }
-    if (!personal.has(parts.slug)) personal.set(parts.slug, []);
-    personal.get(parts.slug).push({ channel: parts.channel });
+    if (!target.personal.has(parts.slug)) target.personal.set(parts.slug, []);
+    target.personal.get(parts.slug).push({ channel: parts.channel });
   }
-  for (const slug of [...personal.keys()]) {
-    if (!(await store.slugOwner(slug))) personal.delete(slug);
+  for (const [tenantId, target] of byTenant) {
+    for (const slug of [...target.personal.keys()]) {
+      if (!(await store.slugOwner(slug, tenantId))) target.personal.delete(slug);
+    }
   }
-  return { shared: [...shared], personal };
+  return byTenant;
 }
 
 /**

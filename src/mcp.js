@@ -134,6 +134,8 @@ async function callTool(params, ctx) {
   const args = params.arguments ?? {};
   const { token, store, audit } = ctx;
   const mailboxes = token.mailboxes;
+  // A token reads only its own tenant.
+  const tenant = token.tenant ?? 'default';
   // An explicit mailbox outside the token's scope yields nothing, never an error that
   // reveals which mailboxes exist.
   const scoped = (mailbox) => (mailbox === undefined || mailboxes.includes(mailbox) ? mailbox : '__none__');
@@ -153,13 +155,13 @@ async function callTool(params, ctx) {
   const record = (tool, extra = {}) => audit({ at: new Date().toISOString(), tokenId: token.id, tool, ...extra });
 
   if (name === 'list_messages') {
-    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, channel, since, limit: limitOf(100, 20) });
+    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, channel, since, limit: limitOf(100, 20), tenant });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map(summary) }));
   }
   if (name === 'search_messages') {
     if (typeof args.query !== 'string' || !args.query) return text('query is required', true);
-    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, channel, since, limit: limitOf(50, 10) });
+    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, channel, since, limit: limitOf(50, 10), tenant });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...summary(m), snippet: snippet(m.text || m.markdown) })) }));
   }
@@ -167,7 +169,7 @@ async function callTool(params, ctx) {
     if (typeof args.id !== 'string' || !Number.isInteger(args.index) || args.index < 0) {
       return text('id and a non-negative integer index are required', true);
     }
-    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes, tenant) : null;
     const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
     record(name, { ids: m ? [m.id] : [] });
     const att = m?.attachments?.[args.index];
@@ -184,7 +186,7 @@ async function callTool(params, ctx) {
   }
   if (name === 'get_message' || name === 'get_attachment_info') {
     if (typeof args.id !== 'string') return text('id is required', true);
-    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes, tenant) : null;
     const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
     record(name, { ids: m ? [m.id] : [] });
     if (!m) return text(JSON.stringify({ found: false }));

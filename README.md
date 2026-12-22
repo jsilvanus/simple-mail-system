@@ -31,7 +31,10 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `SLUG_MIN_LENGTH` | no | Shortest personal address name. Default 3. |
 | `MAX_CHANNELS_PER_SLUG` | no | Channels one address may have. Mail to a new channel beyond this goes to the main address. Default 50. |
 | `RESERVED_NAMES` | no | Comma-separated extra names no one may reserve. Shared mailbox names and common role names (`admin`, `postmaster`, `info`, `noreply`, ...) are always reserved. |
-| `SLUG_RESERVE_GROUP` | no | Group claim whose members may reserve an address. Empty: anyone who can sign in may reserve. |
+| `DEFAULT_TENANT_ID` | no | Id of the `MAIL_DOMAIN` tenant, e.g. the group's tenant name. Default `default`. Members of the group `parish/<id>` then belong to this tenant. |
+| `TENANTS` | no | JSON array of further tenants: `[{"id":"riihimaki","domain":"posti.example.net","spamThreshold":2,"retentionDays":30}]`. Each tenant has its own mail domain, addresses, channels, spam threshold and retention. `MAIL_DOMAIN` is the tenant named by `DEFAULT_TENANT_ID` (default `default`). |
+| `TENANT_GROUP_PATTERN` | no | Regular expression for group claims that name a tenant; the first capture is the tenant id. Default `^parish/([a-z0-9-]+)(?:/\|$)`. |
+| `SLUG_RESERVE_GROUP` | no | Group claim whose members may reserve an address; `{tenant}` is replaced by the tenant id. Empty: every member of a tenant may reserve. |
 | `BREVO_API_KEY` | for attachments | Brevo API key (`api-key` header) used to download attachments. Without it, `get_attachment` returns an error. |
 | `FORWARD_SECRET_<KEYID>` | when a route forwards | HMAC secret for that route's `keyId` (upper-cased, dashes as underscores). |
 | `PORT` | no | Default 3000. |
@@ -41,6 +44,10 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 There are no committed defaults for the domain, retention or spam threshold.
 
 Create a token: `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` gives the client's secret. Store `sha256` of it in `MCP_TOKENS`, and give the secret to the client once.
+
+## Tenants
+
+A tenant is one organisation with its own mail domain. The recipient's domain decides the tenant for incoming mail. Addresses, channels, MCP tokens and push subscriptions belong to one tenant, and a query never returns another tenant's data. A person who belongs to several tenants (from their groups) picks one with the tenant switch on the home page. Shared mailboxes (`MAIL_ROUTES`, `WEB_GROUP_MAILBOXES`) belong to the `default` tenant.
 
 ## Personal addresses and channels
 

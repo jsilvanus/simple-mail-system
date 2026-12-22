@@ -18,8 +18,8 @@ export function createNotifier({ store, vapid, sender = webpush }) {
   sender.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
   return {
     enabled: true,
-    async newMail(mailbox, audit = () => {}) {
-      const subs = await store.subscriptionsFor(mailbox);
+    async newMail(mailbox, audit = () => {}, tenant = 'default') {
+      const subs = await store.subscriptionsFor(mailbox, tenant);
       const payload = JSON.stringify({ title: t(DEFAULT_LANG, 'pushTitle'), body: t(DEFAULT_LANG, 'pushBody', mailbox) });
       await Promise.all(
         subs.map(async (s) => {

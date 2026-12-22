@@ -12,16 +12,22 @@ const cfg = loadConfig();
 const store = cfg.store === 'memory' ? new MemoryStore() : new PgStore({ connectionString: cfg.databaseUrl });
 if (cfg.store === 'postgres') await store.ensureSchema();
 
+// Tenants are stored so that they can be listed and checked; the configuration is the source.
+for (const tenant of cfg.tenants) await store.upsertTenant(tenant);
+
 const web = cfg.web ? await prepareOidc(cfg) : null;
 const notifier = createNotifier({ store, vapid: cfg.vapid });
 const app = createApp({ cfg, store, web, notifier });
 
+// Retention per tenant, each with its own number of days.
 async function purge() {
-  try {
-    const removed = await store.purgeExpired(cfg.retentionDays);
-    stdoutAudit({ at: new Date().toISOString(), event: 'retention', removed });
-  } catch (err) {
-    stdoutAudit({ at: new Date().toISOString(), event: 'retention_error', name: err?.name ?? 'Error' });
+  for (const tenant of cfg.tenants) {
+    try {
+      const removed = await store.purgeExpired(tenant.retentionDays, new Date(), tenant.id);
+      stdoutAudit({ at: new Date().toISOString(), event: 'retention', tenant: tenant.id, removed });
+    } catch (err) {
+      stdoutAudit({ at: new Date().toISOString(), event: 'retention_error', tenant: tenant.id, name: err?.name ?? 'Error' });
+    }
   }
 }
 await purge();

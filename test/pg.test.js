@@ -110,3 +110,28 @@ test('pg: slugs are first come, released slugs are never reused, channels filter
     await s.close();
   }
 });
+
+test('pg: tenants never see each other, dedupe is per tenant, slugs are per tenant', { skip }, async () => {
+  const s = new PgStore({ connectionString: url, max: 2 });
+  try {
+    await s.pool.query('DELETE FROM channels; DELETE FROM slugs; DELETE FROM mail_messages;');
+    const shared = { providerId: 'same-mail', mailbox: 'ilmoitukset' };
+    assert.equal(await s.insert({ ...msg(shared), tenant: 'default' }), 'stored');
+    assert.equal(await s.insert({ ...msg(shared), tenant: 'riihimaki' }), 'stored', 'same provider id in another tenant is a new copy');
+    assert.equal(await s.insert({ ...msg(shared), tenant: 'riihimaki' }), 'duplicate');
+    const def = await s.list({ mailboxes: ['ilmoitukset'], mailbox: 'ilmoitukset', limit: 10, tenant: 'default' });
+    const rih = await s.list({ mailboxes: ['ilmoitukset'], mailbox: 'ilmoitukset', limit: 10, tenant: 'riihimaki' });
+    assert.equal(def.length, 1);
+    assert.equal(rih.length, 1);
+    assert.equal(def[0].tenant, 'default');
+    assert.equal(await s.get(rih[0].id, ['ilmoitukset'], 'default'), null);
+    assert.equal(await s.reserveSlug('ilmoitukset', 'u1', 'default'), 'ok');
+    assert.equal(await s.reserveSlug('ilmoitukset', 'u2', 'riihimaki'), 'ok');
+    assert.equal(await s.slugOwner('ilmoitukset', 'riihimaki'), 'u2');
+    await s.upsertTenant({ id: 'riihimaki', domain: 'posti.riihimaki.example', spamThreshold: 1, retentionDays: 30 });
+    assert.ok((await s.tenantList()).some((t) => t.id === 'riihimaki'));
+  } finally {
+    await s.pool.query('DELETE FROM channels; DELETE FROM slugs; DELETE FROM mail_messages;').catch(() => {});
+    await s.close();
+  }
+});
