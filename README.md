@@ -27,7 +27,11 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `SPAM_THRESHOLD` | yes | Spam score above which a message is quarantined. |
 | `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
 | `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. A route may add `"forward":"https://app.example.org/internal/mail","keyId":"my-app"` to push each stored message to that app (see Forwarding). |
-| `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."]}]`. Only hashes are stored. |
+| `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."],"channel":"optional"}]`. Only hashes are stored. With `channel`, the token reads only that channel. |
+| `SLUG_MIN_LENGTH` | no | Shortest personal address name. Default 3. |
+| `MAX_CHANNELS_PER_SLUG` | no | Channels one address may have. Mail to a new channel beyond this goes to the main address. Default 50. |
+| `RESERVED_NAMES` | no | Comma-separated extra names no one may reserve. Shared mailbox names and common role names (`admin`, `postmaster`, `info`, `noreply`, ...) are always reserved. |
+| `SLUG_RESERVE_GROUP` | no | Group claim whose members may reserve an address. Empty: anyone who can sign in may reserve. |
 | `BREVO_API_KEY` | for attachments | Brevo API key (`api-key` header) used to download attachments. Without it, `get_attachment` returns an error. |
 | `FORWARD_SECRET_<KEYID>` | when a route forwards | HMAC secret for that route's `keyId` (upper-cased, dashes as underscores). |
 | `PORT` | no | Default 3000. |
@@ -37,6 +41,12 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 There are no committed defaults for the domain, retention or spam threshold.
 
 Create a token: `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` gives the client's secret. Store `sha256` of it in `MCP_TOKENS`, and give the secret to the client once.
+
+## Personal addresses and channels
+
+A signed-in person reserves one name, first come first served: mail to `<name>@<domain>` appears in their mailbox. A reserved name belongs to the account, and a released name is never given to anyone else, because old mail may still arrive for it. Mail to a name nobody holds is accepted by Brevo and not stored.
+
+`<name>+<channel>@<domain>` puts mail in a channel. A channel appears when its first message arrives and needs no setup. The owner can filter by channel, mute its notifications, or block it, after which its mail is dropped. Channel names are lower-case letters, digits and dashes, up to 32 characters.
 
 ## Forwarding to apps
 

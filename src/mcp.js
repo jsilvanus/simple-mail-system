@@ -33,6 +33,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         mailbox: { type: 'string' },
+        channel: { type: 'string', description: 'channel name, or "" for the inbox only' },
         since: { type: 'string', description: 'ISO 8601 timestamp' },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
       },
@@ -47,6 +48,7 @@ const TOOLS = [
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 200 },
         mailbox: { type: 'string' },
+        channel: { type: 'string' },
         since: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
       },
@@ -141,18 +143,23 @@ async function callTool(params, ctx) {
     return text('since must be an ISO 8601 timestamp', true);
   }
   const since = args.since;
+  // A channel-scoped token reads only its channel; a request for another channel yields nothing.
+  if (args.channel !== undefined && typeof args.channel !== 'string') return text('channel must be a string', true);
+  const scopedChannel = token.channel;
+  const requested = typeof args.channel === 'string' ? args.channel : undefined;
+  let channel = scopedChannel !== undefined ? (requested === undefined || requested === scopedChannel ? scopedChannel : '__none__') : requested;
   const limitOf = (max, def) => Math.min(Math.max(Number(args.limit) || def, 1), max);
 
   const record = (tool, extra = {}) => audit({ at: new Date().toISOString(), tokenId: token.id, tool, ...extra });
 
   if (name === 'list_messages') {
-    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, since, limit: limitOf(100, 20) });
+    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, channel, since, limit: limitOf(100, 20) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map(summary) }));
   }
   if (name === 'search_messages') {
     if (typeof args.query !== 'string' || !args.query) return text('query is required', true);
-    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, since, limit: limitOf(50, 10) });
+    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, channel, since, limit: limitOf(50, 10) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...summary(m), snippet: snippet(m.text || m.markdown) })) }));
   }
@@ -160,7 +167,8 @@ async function callTool(params, ctx) {
     if (typeof args.id !== 'string' || !Number.isInteger(args.index) || args.index < 0) {
       return text('id and a non-negative integer index are required', true);
     }
-    const m = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
     record(name, { ids: m ? [m.id] : [] });
     const att = m?.attachments?.[args.index];
     if (!att) return text(JSON.stringify({ found: false }));
@@ -176,7 +184,8 @@ async function callTool(params, ctx) {
   }
   if (name === 'get_message' || name === 'get_attachment_info') {
     if (typeof args.id !== 'string') return text('id is required', true);
-    const m = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
     record(name, { ids: m ? [m.id] : [] });
     if (!m) return text(JSON.stringify({ found: false }));
     if (name === 'get_attachment_info') {
@@ -192,7 +201,7 @@ async function callTool(params, ctx) {
 }
 
 function summary(m) {
-  return { id: m.id, mailbox: m.mailbox, from: m.from, to: m.to, subject: m.subject, receivedAt: m.receivedAt, attachments: m.attachments.length };
+  return { id: m.id, mailbox: m.mailbox, channel: m.channel ?? null, from: m.from, to: m.to, subject: m.subject, receivedAt: m.receivedAt, attachments: m.attachments.length };
 }
 
 function snippet(s) {

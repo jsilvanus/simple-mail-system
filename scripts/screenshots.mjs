@@ -50,7 +50,17 @@ await new Promise((r) => app.listen(0, '127.0.0.1', r));
 const port = app.address().port;
 cfg.publicUrl = `http://localhost:${port}`;
 const base = `http://127.0.0.1:${port}`;
-const cookie = `postify_session=${signValue({ sub: 'screenshot-user', mailboxes: ['example-lists', 'news'] }, SECRET, 3600)}`;
+const sessionCookie = (sub, mailboxes, canReserve) => `postify_session=${signValue({ sub, mailboxes, canReserve }, SECRET, 3600)}`;
+// A person with a reserved address and channels, and a person who may reserve one.
+await store.reserveSlug('ilmoitukset', 'channel-owner');
+await store.admitChannel('ilmoitukset', 'kuulutukset', { max: 50 });
+await store.admitChannel('ilmoitukset', 'vuorot', { max: 50 });
+await store.setChannelFlags('ilmoitukset', 'vuorot', { muted: true });
+[['Kuulutus: sunnuntain jumalanpalvelus', 'kuulutukset', 1], ['Kirkkokahvit lauantaina', 'kuulutukset', 4], ['Tammikuun vuorot julkaistu', 'vuorot', 3], ['Yleinen tiedote', null, 6]].forEach(([subject, channel, h], i) =>
+  store.insert({ id: `00000000-0000-4000-8000-00000000002${i}`, providerId: `c${i}`, mailbox: 'ilmoitukset', channel, from: 'seurakunta@example.org', recipients: ['ilmoitukset@posti.example.org'], subject, text: 'Lyhyt tiedote.', markdown: '', spamScore: 0, quarantined: false, receivedAt: at(h), sentAt: null, attachments: [] }));
+const cookie = sessionCookie('screenshot-user', ['example-lists', 'news'], true);
+const channelCookie = sessionCookie('channel-owner', [], true);
+const reserveCookie = sessionCookie('new-person', [], true);
 
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const shots = [
@@ -60,11 +70,13 @@ const shots = [
   { name: 'message-escaped-desktop', path: `/message/00000000-0000-4000-8000-000000000003`, auth: true, vw: 1280, vh: 800 },
   { name: 'mailboxes-phone', path: '/', auth: true, vw: 390, vh: 844 },
   { name: 'messages-phone', path: '/mailbox/example-lists', auth: true, vw: 390, vh: 844 },
+  { name: 'reserve-address-desktop', path: '/', auth: true, who: reserveCookie, vw: 1280, vh: 720 },
+  { name: 'channels-desktop', path: '/mailbox/ilmoitukset?channel=kuulutukset', auth: true, who: channelCookie, vw: 1280, vh: 800 },
 ];
 const results = [];
 for (const s of shots) {
   const context = await browser.newContext({ viewport: { width: s.vw, height: s.vh }, deviceScaleFactor: 2, serviceWorkers: 'block' });
-  if (s.auth) await context.addCookies([{ name: 'postify_session', value: cookie.split('=')[1], url: base }]);
+  if (s.auth) await context.addCookies([{ name: 'postify_session', value: (s.who ?? cookie).split('=')[1], url: base }]);
   const page = await context.newPage();
   const blocked = [];
   page.on('console', (m) => { if (m.type() === 'error') blocked.push(m.text()); });

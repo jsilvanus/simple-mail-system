@@ -1,3 +1,5 @@
+import { validChannel } from './routing.js';
+
 // Configuration from environment variables. Nothing deployment-specific is committed:
 // domain, retention and spam threshold are required inputs, not defaults.
 
@@ -22,6 +24,10 @@ export function loadConfig(env = process.env) {
     brevoApiKey: env.BREVO_API_KEY || '',
     routes: withSecrets(parseRoutes(env.MAIL_ROUTES || '[]'), env),
     mcpTokens: parseTokens(env.MCP_TOKENS || '[]'),
+    slugMinLength: optionalInt(env, 'SLUG_MIN_LENGTH', 3),
+    maxChannelsPerSlug: optionalInt(env, 'MAX_CHANNELS_PER_SLUG', 50),
+    reservedNames: (env.RESERVED_NAMES || '').split(',').map((n) => n.trim().toLowerCase()).filter(Boolean),
+    slugReserveGroup: (env.SLUG_RESERVE_GROUP || '').trim(),
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),
     port: Number(env.PORT || 3000),
   };
@@ -31,6 +37,13 @@ function required(env, name) {
   const value = env[name];
   if (!value || !value.trim()) throw new Error(`${name} is required`);
   return value.trim();
+}
+
+function optionalInt(env, name, def) {
+  if (env[name] === undefined || env[name] === '') return def;
+  const n = Number(env[name]);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a positive integer`);
+  return n;
 }
 
 function positiveNumber(env, name) {
@@ -81,7 +94,8 @@ export function withSecrets(routes, env) {
 }
 
 /**
- * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."] }.
+ * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."], "channel": "optional" }.
+ * With "channel", the token reads only that channel of its mailboxes.
  * Only hashes are configured; the raw token is given to the client once, outside this service.
  * @param {string} raw
  */
@@ -92,7 +106,10 @@ export function parseTokens(raw) {
     if (!t || typeof t.id !== 'string' || typeof t.sha256 !== 'string' || !Array.isArray(t.mailboxes)) {
       throw new Error('each MCP_TOKENS entry needs "id", "sha256" and "mailboxes"');
     }
-    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String) };
+    if (t.channel !== undefined && !validChannel(t.channel)) {
+      throw new Error('MCP_TOKENS "channel" must be a channel name (a-z, 0-9, dash)');
+    }
+    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String), channel: t.channel };
   });
 }
 

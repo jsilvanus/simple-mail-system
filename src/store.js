@@ -14,6 +14,72 @@ export class MemoryStore {
     this.index = new Map();
     /** @type {Map<string, object>} endpoint -> subscription */
     this.subs = new Map();
+    /** @type {Map<string, {owner: string, releasedAt: string|null}>} slug -> reservation (never deleted) */
+    this.slugs = new Map();
+    /** @type {Map<string, {muted: boolean, blocked: boolean}>} "slug\nchannel" -> flags */
+    this.channels = new Map();
+  }
+
+  // --- addresses ---------------------------------------------------------------
+
+  /** @returns {Promise<string|null>} owner account of an active slug, or null */
+  async slugOwner(slug) {
+    const e = this.slugs.get(slug);
+    return e && !e.releasedAt ? e.owner : null;
+  }
+
+  /** @returns {Promise<string[]>} active slugs of one account */
+  async slugsOwnedBy(sub) {
+    return [...this.slugs].filter(([, e]) => e.owner === sub && !e.releasedAt).map(([slug]) => slug);
+  }
+
+  /**
+   * One active slug per account, first come first served. A slug is never given to anyone
+   * else again, even after release.
+   * @returns {Promise<'ok'|'taken'|'has-slug'>}
+   */
+  async reserveSlug(slug, sub) {
+    if (this.slugs.has(slug)) return 'taken';
+    if ((await this.slugsOwnedBy(sub)).length > 0) return 'has-slug';
+    this.slugs.set(slug, { owner: sub, releasedAt: null });
+    return 'ok';
+  }
+
+  /** @returns {Promise<boolean>} true when the slug was active and owned by `sub` */
+  async releaseSlug(slug, sub) {
+    const e = this.slugs.get(slug);
+    if (!e || e.owner !== sub || e.releasedAt) return false;
+    e.releasedAt = new Date().toISOString();
+    return true;
+  }
+
+  /**
+   * Admits mail to a channel. A new channel appears on its first message, up to `max` per slug.
+   * @returns {Promise<{status: 'ok'|'blocked'|'full', muted: boolean}>}
+   */
+  async admitChannel(slug, channel, { max }) {
+    const key = `${slug}\n${channel}`;
+    const f = this.channels.get(key);
+    if (f) return { status: f.blocked ? 'blocked' : 'ok', muted: f.muted };
+    const count = [...this.channels.keys()].filter((k) => k.startsWith(`${slug}\n`)).length;
+    if (count >= max) return { status: 'full', muted: false };
+    this.channels.set(key, { muted: false, blocked: false });
+    return { status: 'ok', muted: false };
+  }
+
+  /** @returns {Promise<{channel: string, muted: boolean, blocked: boolean}[]>} */
+  async channelsFor(slug) {
+    return [...this.channels]
+      .filter(([k]) => k.startsWith(`${slug}\n`))
+      .map(([k, f]) => ({ channel: k.slice(slug.length + 1), muted: f.muted, blocked: f.blocked }));
+  }
+
+  /** @returns {Promise<boolean>} false when the channel does not exist yet */
+  async setChannelFlags(slug, channel, flags) {
+    const f = this.channels.get(`${slug}\n${channel}`);
+    if (!f) return false;
+    Object.assign(f, flags);
+    return true;
   }
 
   /** @param {{ endpoint: string, p256dh: string, auth: string, userSub: string, mailboxes: string[] }} s */
@@ -39,19 +105,21 @@ export class MemoryStore {
   insert(msg) {
     const key = `${msg.mailbox}\n${msg.providerId}`;
     if (this.index.has(key)) return 'duplicate';
-    this.messages.set(msg.id, { ...msg });
+    this.messages.set(msg.id, { ...msg, channel: msg.channel ?? null });
     this.index.set(key, msg.id);
     return 'stored';
   }
 
   /**
-   * @param {{ mailboxes: string[], mailbox?: string, since?: string, limit: number }} q
+   * channel: undefined = any; '' = inbox only (no channel); a name = that channel only.
+   * @param {{ mailboxes: string[], mailbox?: string, channel?: string, since?: string, limit: number }} q
    */
-  list({ mailboxes, mailbox, since, limit }) {
+  list({ mailboxes, mailbox, channel, since, limit }) {
     const allowed = new Set(mailboxes);
     const sinceMs = since ? Date.parse(since) : null;
     return [...this.messages.values()]
       .filter((m) => allowed.has(m.mailbox) && (!mailbox || m.mailbox === mailbox))
+      .filter((m) => channel === undefined || (channel === '' ? m.channel === null : m.channel === channel))
       .filter((m) => !m.quarantined)
       .filter((m) => sinceMs === null || Date.parse(m.receivedAt) >= sinceMs)
       .sort((a, b) => (a.receivedAt < b.receivedAt ? 1 : -1))
@@ -59,9 +127,9 @@ export class MemoryStore {
   }
 
   /** Case-insensitive substring search over subject, plain text and markdown. */
-  search({ query, mailboxes, mailbox, since, limit }) {
+  search({ query, mailboxes, mailbox, channel, since, limit }) {
     const q = query.toLowerCase();
-    return this.list({ mailboxes, mailbox, since, limit: Infinity })
+    return this.list({ mailboxes, mailbox, channel, since, limit: Infinity })
       .filter((m) => `${m.subject}\n${m.text || m.markdown}`.toLowerCase().includes(q))
       .slice(0, limit);
   }

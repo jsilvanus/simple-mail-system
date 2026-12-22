@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { checkBearer, handleWebhook } from './brevo.js';
 import { normalizeItem } from './normalize.js';
-import { resolveMailboxes } from './routing.js';
+import { resolveTargets } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
 import { downloadAttachment } from './attachments.js';
@@ -24,17 +24,17 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null }) {
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey }) : null;
   const handleInbound = async (msg) => {
-    const mailboxes = resolveMailboxes(msg.recipients, cfg);
-    if (mailboxes.length === 0) {
+    const { shared, personal } = await resolveTargets(msg.recipients, cfg, store);
+    if (shared.length === 0 && personal.size === 0) {
       audit({ at: new Date().toISOString(), event: 'inbound', result: 'dropped' });
       return { status: 'dropped' };
     }
     const quarantined = msg.spamScore !== null && msg.spamScore > cfg.spamThreshold;
     const results = [];
-    for (const mailbox of mailboxes) {
+    for (const mailbox of shared) {
       // Each copy gets its own server id; the dedupe key is (mailbox, providerId).
       const id = randomUUID();
-      const result = await store.insert({ ...msg, id, mailbox, quarantined });
+      const result = await store.insert({ ...msg, id, mailbox, quarantined, channel: null });
       const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
       if (result === 'stored' && route && !quarantined) {
         // Fire and forget: the message is already stored, so Brevo gets its 200 now.
@@ -42,7 +42,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
           .then(() =>
             forward(
               { url: route.forward, keyId: route.keyId, secret: route.secret },
-              { mailbox, message: publicMessage({ ...msg, id, mailbox }) },
+              { mailbox, message: publicMessage({ ...msg, id, mailbox, channel: null }) },
               { audit },
             ),
           )
@@ -53,8 +53,39 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       results.push(result);
     }
-    audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: mailboxes.length, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
-    return { status: results.includes('stored') ? 'stored' : 'duplicate' };
+    // Personal addresses: one copy per slug, in the first admitted channel among its recipients.
+    for (const [slug, candidates] of personal) {
+      const pick = await pickChannel(slug, candidates);
+      if (!pick) {
+        audit({ at: new Date().toISOString(), event: 'inbound', result: 'blocked' });
+        continue;
+      }
+      const id = randomUUID();
+      const result = await store.insert({ ...msg, id, mailbox: slug, quarantined, channel: pick.channel });
+      if (result === 'stored' && !quarantined && !pick.muted) {
+        notifier.newMail(slug, audit).catch(() => {});
+      }
+      results.push(result);
+    }
+    audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: shared.length + personal.size, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
+    return { status: results.includes('stored') ? 'stored' : results.length ? 'duplicate' : 'dropped' };
+  };
+
+  /**
+   * Chooses where a slug's copy goes. A blocked channel drops it (unless the plain address
+   * was also a recipient); a full channel list falls back to the inbox.
+   * @returns {Promise<{channel: string|null, muted: boolean}|null>} null = drop
+   */
+  const pickChannel = async (slug, candidates) => {
+    const max = cfg.maxChannelsPerSlug ?? 50;
+    let inbox = candidates.some((c) => c.channel === null);
+    for (const c of candidates) {
+      if (c.channel === null) continue;
+      const r = await store.admitChannel(slug, c.channel, { max });
+      if (r.status === 'ok') return { channel: c.channel, muted: r.muted };
+      if (r.status === 'full') inbox = true;
+    }
+    return inbox ? { channel: null, muted: false } : null;
   };
 
   const readJson = async (req) => {
@@ -66,6 +97,11 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
     } catch {
       return null;
     }
+  };
+
+  const readForm = async (req) => {
+    const raw = await readBody(req, MAX_SMALL_JSON);
+    return raw === null ? null : new URLSearchParams(raw);
   };
 
   const base = cfg.basePath || '';
@@ -85,7 +121,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (cfg.web && web) {
         const url = new URL(req.url, 'http://localhost');
-        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, audit })) return;
+        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit })) return;
       }
       if (req.url === '/brevo/inbound') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -151,6 +187,7 @@ export function publicMessage(m) {
     receivedAt: m.receivedAt,
     sentAt: m.sentAt,
     attachments: m.attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size })),
+    channel: m.channel ?? null,
   };
 }
 
