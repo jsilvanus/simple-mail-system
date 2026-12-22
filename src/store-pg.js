@@ -70,6 +70,24 @@ CREATE TABLE IF NOT EXISTS channels (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS tenant_id text NOT NULL DEFAULT 'default';
+CREATE TABLE IF NOT EXISTS apps (
+  tenant_id           text NOT NULL,
+  slug                text NOT NULL,
+  name                text NOT NULL,
+  forward_url         text NOT NULL DEFAULT '',
+  forward_secret_enc  text NOT NULL DEFAULT '',
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, slug)
+);
+CREATE TABLE IF NOT EXISTS app_keys (
+  id          text PRIMARY KEY,
+  tenant_id   text NOT NULL,
+  slug        text NOT NULL,
+  key_hash    text NOT NULL UNIQUE,
+  label       text NOT NULL DEFAULT '',
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  revoked_at  timestamptz
+);
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'channels_tenant_pk') THEN
     ALTER TABLE channels DROP CONSTRAINT IF EXISTS channels_pkey;
@@ -191,6 +209,80 @@ export class PgStore {
     }
   }
 
+  // --- apps --------------------------------------------------------------------
+
+  /** An app takes a slug no person has (active or released) and no other app has. */
+  async appAdd(tenant, slug, { name, forwardUrl, forwardSecretEnc }) {
+    const taken = await this.query(
+      `SELECT 1 FROM slugs WHERE tenant_id = $1 AND slug = $2 UNION ALL SELECT 1 FROM apps WHERE tenant_id = $1 AND slug = $2`,
+      [tenant, slug],
+    );
+    if (taken.length) return 'taken';
+    const r = await this.pool.query(
+      `INSERT INTO apps (tenant_id, slug, name, forward_url, forward_secret_enc) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+      [tenant, slug, name, forwardUrl, forwardSecretEnc],
+    );
+    return r.rowCount === 1 ? 'ok' : 'taken';
+  }
+
+  async appGet(slug, tenant = DEFAULT_TENANT) {
+    const r = await this.query(`SELECT * FROM apps WHERE tenant_id = $1 AND slug = $2`, [tenant, slug]);
+    return r.length ? appRow(r[0]) : null;
+  }
+
+  async appList(tenant = DEFAULT_TENANT) {
+    const r = await this.query(`SELECT * FROM apps WHERE tenant_id = $1 ORDER BY slug`, [tenant]);
+    return r.map(appRow);
+  }
+
+  async appSetForward(tenant, slug, forwardUrl, forwardSecretEnc) {
+    const r = await this.pool.query(
+      `UPDATE apps SET forward_url = $3, forward_secret_enc = $4 WHERE tenant_id = $1 AND slug = $2`,
+      [tenant, slug, forwardUrl, forwardSecretEnc],
+    );
+    return r.rowCount === 1;
+  }
+
+  async appKeyAdd(tenant, slug, { id, hash, label }) {
+    const r = await this.pool.query(
+      `INSERT INTO app_keys (id, tenant_id, slug, key_hash, label)
+       SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM apps WHERE tenant_id = $2 AND slug = $3)`,
+      [id, tenant, slug, hash, label],
+    );
+    return r.rowCount === 1;
+  }
+
+  async appKeysFor(tenant, slug) {
+    const r = await this.query(
+      `SELECT id, label, created_at, revoked_at FROM app_keys WHERE tenant_id = $1 AND slug = $2 ORDER BY created_at`,
+      [tenant, slug],
+    );
+    return r.map((x) => ({
+      id: x.id,
+      label: x.label,
+      createdAt: new Date(x.created_at).toISOString(),
+      revokedAt: x.revoked_at ? new Date(x.revoked_at).toISOString() : null,
+    }));
+  }
+
+  async appKeyRevoke(tenant, slug, id) {
+    const r = await this.pool.query(
+      `UPDATE app_keys SET revoked_at = now() WHERE id = $1 AND tenant_id = $2 AND slug = $3 AND revoked_at IS NULL`,
+      [id, tenant, slug],
+    );
+    return r.rowCount === 1;
+  }
+
+  async appKeyFind(hash) {
+    const r = await this.query(
+      `SELECT k.id, k.tenant_id, k.slug FROM app_keys k
+       JOIN apps a ON a.tenant_id = k.tenant_id AND a.slug = k.slug
+       WHERE k.key_hash = $1 AND k.revoked_at IS NULL`,
+      [hash],
+    );
+    return r.length ? { tenant: r[0].tenant_id, slug: r[0].slug, id: r[0].id } : null;
+  }
+
   // --- attachment copies -------------------------------------------------------
 
   /** Sets fields of one attachment of one message, in the message's tenant only. */
@@ -270,6 +362,7 @@ export class PgStore {
   /** @returns {Promise<'ok'|'taken'|'has-slug'>} */
   async reserveSlug(slug, sub, tenant = DEFAULT_TENANT) {
     if ((await this.query(`SELECT 1 FROM slugs WHERE tenant_id = $1 AND slug = $2`, [tenant, slug])).length) return 'taken';
+    if ((await this.query(`SELECT 1 FROM apps WHERE tenant_id = $1 AND slug = $2`, [tenant, slug])).length) return 'taken';
     if ((await this.query(`SELECT 1 FROM slugs WHERE tenant_id = $1 AND owner_sub = $2 AND released_at IS NULL`, [tenant, sub])).length) return 'has-slug';
     try {
       const r = await this.pool.query(`INSERT INTO slugs (tenant_id, slug, owner_sub) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [tenant, slug, sub]);
@@ -351,5 +444,16 @@ export function rowToMessage(row) {
     sentAt: row.sent_at,
     attachments: row.attachments,
     channel: row.channel ?? null,
+  };
+}
+
+function appRow(r) {
+  return {
+    tenant: r.tenant_id,
+    slug: r.slug,
+    name: r.name,
+    forwardUrl: r.forward_url,
+    forwardSecretEnc: r.forward_secret_enc,
+    createdAt: new Date(r.created_at).toISOString(),
   };
 }

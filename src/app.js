@@ -10,6 +10,7 @@ import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
 import { downloadAttachment, copyAttachment, readAttachment } from './attachments.js';
 import { handleWeb } from './web.js';
+import { decryptSecret, hashAppKey, secretKeyOf } from './apps.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_JSON = 16 * 1024;
@@ -24,6 +25,23 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null, objects = null }) {
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey, maxBytes: cfg.maxAttachmentBytes }) : null;
   const attachmentReader = { read: (att) => readAttachment({ att, objects, fetchAttachment }) };
+  const appKey = secretKeyOf(cfg.appSecretKey);
+  // An app's mail goes to the app, signed with the app's own secret. The channel is in the message;
+  // what a channel means is up to the app. Personal slugs without an app return null here.
+  const forwardToApp = async (slug, tenantId, copy) => {
+    if (!appKey) return;
+    const app = await store.appGet(slug, tenantId);
+    if (!app?.forwardUrl || !app.forwardSecretEnc) return;
+    const route = { url: app.forwardUrl, keyId: slug, secret: decryptSecret(app.forwardSecretEnc, appKey) };
+    await forward(route, { mailbox: slug, message: publicMessage(copy) }, { audit });
+  };
+  // An app's API key reads only that app's mail over MCP. Looked up by hash; never stored in clear.
+  const appKeyToken = async (header) => {
+    const m = /^Bearer (pa_[A-Za-z0-9_-]{20,})$/.exec(typeof header === 'string' ? header : '');
+    if (!m) return null;
+    const k = await store.appKeyFind(hashAppKey(m[1]));
+    return k ? { id: `app:${k.slug}`, tenant: k.tenant, mailboxes: [k.slug], channel: undefined } : null;
+  };
   // With object storage, each attachment of a visible copy is queued for copying (state 'pending').
   // Quarantined copies are never shown, so they are not copied.
   const withCopyState = (attachments, visible) =>
@@ -83,6 +101,9 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         const attachments = withCopyState(msg.attachments, !quarantined);
         const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox: slug, quarantined, channel: pick.channel, attachments });
         if (result === 'stored') scheduleCopies(id, tenantId, tenant, attachments);
+        if (result === 'stored' && !quarantined) {
+          forwardToApp(slug, tenantId, { ...msg, id, mailbox: slug, channel: pick.channel, attachments }).catch(() => {});
+        }
         if (result === 'stored' && !quarantined && !pick.muted) {
           notifier.newMail(slug, audit, tenantId).catch(() => {});
         }
@@ -144,7 +165,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (cfg.web && web) {
         const url = new URL(req.url, 'http://localhost');
-        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit, attachments: attachmentReader })) return;
+        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit, attachments: attachmentReader, appKey })) return;
       }
       if (req.url === '/brevo/inbound') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -164,7 +185,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (req.url === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
-        const token = authenticate(req.headers.authorization, cfg.mcpTokens);
+        const token = authenticate(req.headers.authorization, cfg.mcpTokens) ?? (await appKeyToken(req.headers.authorization));
         if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
         const raw = await readBody(req);
         if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });

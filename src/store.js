@@ -23,6 +23,10 @@ export class MemoryStore {
     this.channels = new Map();
     /** @type {Map<string, object>} tenant id -> tenant */
     this.tenants = new Map();
+    /** @type {Map<string, object>} "tenant\nslug" -> app */
+    this.apps = new Map();
+    /** @type {Map<string, object>} key id -> app key (hash only) */
+    this.appKeys = new Map();
   }
 
   // --- tenants -----------------------------------------------------------------
@@ -75,7 +79,7 @@ export class MemoryStore {
    * @returns {Promise<'ok'|'taken'|'has-slug'>}
    */
   async reserveSlug(slug, sub, tenant = DEFAULT_TENANT) {
-    if (this.slugs.has(`${tenant}\n${slug}`)) return 'taken';
+    if (this.slugs.has(`${tenant}\n${slug}`) || this.apps.has(`${tenant}\n${slug}`)) return 'taken';
     if ((await this.slugsOwnedBy(sub, tenant)).length > 0) return 'has-slug';
     this.slugs.set(`${tenant}\n${slug}`, { owner: sub, releasedAt: null });
     return 'ok';
@@ -164,6 +168,58 @@ export class MemoryStore {
     const m = this.messages.get(id);
     if (!m || m.tenant !== tenant || m.quarantined || !mailboxes.includes(m.mailbox)) return null;
     return m;
+  }
+
+  // --- apps --------------------------------------------------------------------
+
+  /** An app takes a slug no person has (active or released) and no other app has. */
+  async appAdd(tenant, slug, { name, forwardUrl, forwardSecretEnc }) {
+    const k = `${tenant}\n${slug}`;
+    if (this.slugs.has(k) || this.apps.has(k)) return 'taken';
+    this.apps.set(k, { tenant, slug, name, forwardUrl, forwardSecretEnc, createdAt: new Date().toISOString() });
+    return 'ok';
+  }
+
+  async appGet(slug, tenant = DEFAULT_TENANT) {
+    return this.apps.get(`${tenant}\n${slug}`) ?? null;
+  }
+
+  async appList(tenant = DEFAULT_TENANT) {
+    return [...this.apps.values()].filter((a) => a.tenant === tenant);
+  }
+
+  async appSetForward(tenant, slug, forwardUrl, forwardSecretEnc) {
+    const a = this.apps.get(`${tenant}\n${slug}`);
+    if (!a) return false;
+    Object.assign(a, { forwardUrl, forwardSecretEnc });
+    return true;
+  }
+
+  async appKeyAdd(tenant, slug, { id, hash, label }) {
+    if (!this.apps.has(`${tenant}\n${slug}`)) return false;
+    this.appKeys.set(id, { id, tenant, slug, hash, label, createdAt: new Date().toISOString(), revokedAt: null });
+    return true;
+  }
+
+  async appKeysFor(tenant, slug) {
+    return [...this.appKeys.values()]
+      .filter((k) => k.tenant === tenant && k.slug === slug)
+      .map(({ id, label, createdAt, revokedAt }) => ({ id, label, createdAt, revokedAt }));
+  }
+
+  async appKeyRevoke(tenant, slug, id) {
+    const k = this.appKeys.get(id);
+    if (!k || k.tenant !== tenant || k.slug !== slug || k.revokedAt) return false;
+    k.revokedAt = new Date().toISOString();
+    return true;
+  }
+
+  /** @returns {Promise<{tenant: string, slug: string, id: string}|null>} an active key of an existing app */
+  async appKeyFind(hash) {
+    for (const k of this.appKeys.values()) {
+      if (k.hash === hash && !k.revokedAt && this.apps.has(`${k.tenant}\n${k.slug}`)) return { tenant: k.tenant, slug: k.slug, id: k.id };
+    }
+    return null;
   }
 
   // --- attachment copies -------------------------------------------------------
