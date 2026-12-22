@@ -6,6 +6,7 @@ export const DEFAULT_LANG = 'fi';
 
 const STRINGS = {
   fi: {
+    tenantsTitle: 'Organisaatiot',
     yourAddress: 'Oma osoitteesi',
     addressHelp: 'Lähetä viestejä tähän osoitteeseen. Lisäosoitteet kanavina: nimi+kanava@… Kanava ilmestyy, kun siihen tulee ensimmäinen viesti.',
     addressRelease: 'Luovuta osoite',
@@ -62,6 +63,7 @@ const STRINGS = {
     langLabel: 'Kieli',
   },
   en: {
+    tenantsTitle: 'Organisations',
     yourAddress: 'Your address',
     addressHelp: 'Send mail to this address. Extra addresses are channels: name+channel@… A channel appears when it gets its first message.',
     addressRelease: 'Release address',

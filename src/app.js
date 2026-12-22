@@ -24,51 +24,58 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage, attachmentFetch = downloadAttachment, notifier = NO_PUSH, web = null }) {
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey }) : null;
   const handleInbound = async (msg) => {
-    const { shared, personal } = await resolveTargets(msg.recipients, cfg, store);
-    if (shared.length === 0 && personal.size === 0) {
+    const byTenant = await resolveTargets(msg.recipients, cfg, store);
+    if (byTenant.size === 0) {
       audit({ at: new Date().toISOString(), event: 'inbound', result: 'dropped' });
       return { status: 'dropped' };
     }
-    const quarantined = msg.spamScore !== null && msg.spamScore > cfg.spamThreshold;
     const results = [];
-    for (const mailbox of shared) {
-      // Each copy gets its own server id; the dedupe key is (mailbox, providerId).
-      const id = randomUUID();
-      const result = await store.insert({ ...msg, id, mailbox, quarantined, channel: null });
-      const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
-      if (result === 'stored' && route && !quarantined) {
-        // Fire and forget: the message is already stored, so Brevo gets its 200 now.
-        Promise.resolve()
-          .then(() =>
-            forward(
-              { url: route.forward, keyId: route.keyId, secret: route.secret },
-              { mailbox, message: publicMessage({ ...msg, id, mailbox, channel: null }) },
-              { audit },
-            ),
-          )
-          .catch(() => {});
+    let copies = 0;
+    for (const [tenantId, target] of byTenant) {
+      const { tenant } = target;
+      const quarantined = msg.spamScore !== null && msg.spamScore > tenant.spamThreshold;
+      for (const mailbox of target.shared) {
+        copies += 1;
+        // Each copy gets its own server id; the dedupe key is (tenant, mailbox, providerId).
+        const id = randomUUID();
+        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox, quarantined, channel: null });
+        const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
+        if (result === 'stored' && route && !quarantined) {
+          // Fire and forget: the message is already stored, so Brevo gets its 200 now.
+          Promise.resolve()
+            .then(() =>
+              forward(
+                { url: route.forward, keyId: route.keyId, secret: route.secret },
+                { mailbox, message: publicMessage({ ...msg, id, mailbox, channel: null }) },
+                { audit },
+              ),
+            )
+            .catch(() => {});
+        }
+        if (result === 'stored' && !quarantined) {
+          notifier.newMail(mailbox, audit, tenantId).catch(() => {});
+        }
+        results.push(result);
       }
-      if (result === 'stored' && !quarantined) {
-        notifier.newMail(mailbox, audit).catch(() => {});
+      // Personal addresses: one copy per slug, in the first admitted channel among its recipients.
+      for (const [slug, candidates] of target.personal) {
+        copies += 1;
+        const pick = await pickChannel(slug, candidates, tenantId, tenant);
+        if (!pick) {
+          audit({ at: new Date().toISOString(), event: 'inbound', result: 'blocked' });
+          continue;
+        }
+        const id = randomUUID();
+        const result = await store.insert({ ...msg, id, tenant: tenantId, mailbox: slug, quarantined, channel: pick.channel });
+        if (result === 'stored' && !quarantined && !pick.muted) {
+          notifier.newMail(slug, audit, tenantId).catch(() => {});
+        }
+        results.push(result);
       }
-      results.push(result);
     }
-    // Personal addresses: one copy per slug, in the first admitted channel among its recipients.
-    for (const [slug, candidates] of personal) {
-      const pick = await pickChannel(slug, candidates);
-      if (!pick) {
-        audit({ at: new Date().toISOString(), event: 'inbound', result: 'blocked' });
-        continue;
-      }
-      const id = randomUUID();
-      const result = await store.insert({ ...msg, id, mailbox: slug, quarantined, channel: pick.channel });
-      if (result === 'stored' && !quarantined && !pick.muted) {
-        notifier.newMail(slug, audit).catch(() => {});
-      }
-      results.push(result);
-    }
-    audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: shared.length + personal.size, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
-    return { status: results.includes('stored') ? 'stored' : results.length ? 'duplicate' : 'dropped' };
+    audit({ at: new Date().toISOString(), event: 'inbound', copies, result: results.includes('stored') ? 'stored' : results.length ? 'duplicate' : 'dropped' });
+    if (results.length === 0) return { status: 'dropped' };
+    return { status: results.includes('stored') ? 'stored' : 'duplicate' };
   };
 
   /**
@@ -76,12 +83,12 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
    * was also a recipient); a full channel list falls back to the inbox.
    * @returns {Promise<{channel: string|null, muted: boolean}|null>} null = drop
    */
-  const pickChannel = async (slug, candidates) => {
+  const pickChannel = async (slug, candidates, tenantId, tenant) => {
     const max = cfg.maxChannelsPerSlug ?? 50;
     let inbox = candidates.some((c) => c.channel === null);
     for (const c of candidates) {
       if (c.channel === null) continue;
-      const r = await store.admitChannel(slug, c.channel, { max });
+      const r = await store.admitChannel(slug, c.channel, { max, tenant: tenantId });
       if (r.status === 'ok') return { channel: c.channel, muted: r.muted };
       if (r.status === 'full') inbox = true;
     }

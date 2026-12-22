@@ -15,7 +15,7 @@ import { cookieHeader, parseCookies, readValue, signValue } from './session.js';
 import { authorizationUrl, discover, exchangeCode, pkcePair, randomToken, verifyIdToken, remoteJwks } from './oidc.js';
 import { CSP, esc, page } from './html.js';
 import { LANGS, langFrom, t } from './i18n.js';
-import { slugProblem, validChannel } from './routing.js';
+import { slugProblem, tenantsOf, validChannel } from './routing.js';
 
 const SESSION_TTL = 8 * 60 * 60;
 const ERRORS = {
@@ -37,6 +37,13 @@ export function mailboxesForClaims(claims, cfg) {
   const set = new Set();
   for (const g of groups) for (const m of cfg.webGroupMailboxes[g] ?? []) set.add(m);
   return [...set];
+}
+
+/** Tenant entries of a session. Sessions from before tenants existed hold one 'default' entry. */
+export function sessionTenants(session, defaultId = 'default') {
+  if (!session) return [];
+  if (Array.isArray(session.tenants)) return session.tenants;
+  return [{ id: defaultId, mailboxes: session.mailboxes ?? [], canReserve: !!session.canReserve }];
 }
 
 /** Group claims as a list. */
@@ -78,7 +85,14 @@ export async function handleWeb(req, res, url, ctx) {
   const notFound = () => send(404, P({ title: t(lang, 'notFound'), lang, body: `<h1>${esc(t(lang, 'notFound'))}</h1>` }));
   const session = readValue(cookies.postify_session, cfg.sessionSecret);
   // Shared mailboxes from groups, plus the personal address (slug) this account reserved.
-  const allowedMailboxes = async () => [...new Set([...session.mailboxes, ...(await store.slugsOwnedBy(session.sub))])];
+  // A session holds one entry per tenant the person belongs to. The tenant in use is chosen with
+  // the postify_tenant cookie (see GET /tenant), and defaults to the first one.
+  const defaultId = cfg.defaultTenantId ?? 'default';
+  const tenants = sessionTenants(session, defaultId);
+  const current = tenants.find((x) => x.id === cookies.postify_tenant) ?? tenants[0] ?? null;
+  const tid = current?.id ?? defaultId;
+  const tenantRow = tenantsOf(cfg).find((x) => x.id === tid);
+  const allowedMailboxes = async () => [...new Set([...(current?.mailboxes ?? []), ...(await store.slugsOwnedBy(session.sub, tid))])];
 
   if (req.method === 'GET' && url.pathname.startsWith('/static/')) {
     const name = url.pathname.slice('/static/'.length);
@@ -114,15 +128,27 @@ export async function handleWeb(req, res, url, ctx) {
       const claims = await verifyIdToken(tokens.id_token, { issuer: cfg.oidcIssuer, clientId: cfg.oidcClientId, nonce: tx.nonce, jwks: web.jwks });
       const mailboxes = mailboxesForClaims(claims, cfg);
       const groups = groupsFromClaims(claims, cfg);
-      // Without SLUG_RESERVE_GROUP, anyone who can sign in (has a mailbox) may reserve an address.
-      // With it, only members of that group may, and they may sign in to do so even without a mailbox.
-      const canReserve = cfg.slugReserveGroup ? groups.includes(cfg.slugReserveGroup) : mailboxes.length > 0;
-      if (mailboxes.length === 0 && !canReserve) {
-        audit({ at: new Date().toISOString(), event: 'login_no_mailboxes' });
+      const knownTenants = new Set(tenantsOf(cfg).map((x) => x.id));
+      // Tenant membership comes from the groups (TENANT_GROUP_PATTERN). Shared mailboxes from
+      // WEB_GROUP_MAILBOXES belong to the 'default' tenant.
+      const memberOf = new Set();
+      for (const g of groups) {
+        const m = cfg.tenantGroupPattern?.exec(g);
+        if (m && knownTenants.has(m[1])) memberOf.add(m[1]);
+      }
+      if (mailboxes.length > 0) memberOf.add(defaultId);
+      const list = [...memberOf].map((id) => ({
+        id,
+        mailboxes: id === defaultId ? mailboxes : [],
+        // Any member may reserve an address; SLUG_RESERVE_GROUP ('{tenant}' is replaced) restricts it.
+        canReserve: cfg.slugReserveGroup ? groups.includes(cfg.slugReserveGroup.replaceAll('{tenant}', id)) : true,
+      }));
+      if (list.length === 0) {
+        audit({ at: new Date().toISOString(), event: 'login_no_access' });
         return send(403, P({ title: t(lang, 'noAccessTitle'), lang, body: `<h1>${esc(t(lang, 'noAccessTitle'))}</h1><p>${esc(t(lang, 'noAccessBody'))}</p>` }), { 'set-cookie': clear });
       }
-      const token = signValue({ sub: String(claims.sub), mailboxes, canReserve }, cfg.sessionSecret, SESSION_TTL);
-      audit({ at: new Date().toISOString(), event: 'login', mailboxes: mailboxes.length });
+      const token = signValue({ sub: String(claims.sub), tenants: list }, cfg.sessionSecret, SESSION_TTL);
+      audit({ at: new Date().toISOString(), event: 'login', tenants: list.length });
       return redirect(at('/'), { 'set-cookie': [clear, ck('postify_session', token, { maxAge: SESSION_TTL })] });
     } catch (err) {
       audit({ at: new Date().toISOString(), event: 'login_failed', name: err?.name ?? 'Error' });
@@ -151,8 +177,15 @@ export async function handleWeb(req, res, url, ctx) {
       return json(200, { ok: true });
     }
     if (typeof body.keys?.p256dh !== 'string' || typeof body.keys?.auth !== 'string') return json(400, { error: 'invalid keys' });
-    await store.saveSubscription({ endpoint: body.endpoint, p256dh: body.keys.p256dh, auth: body.keys.auth, userSub: session.sub, mailboxes: await allowedMailboxes() });
+    await store.saveSubscription({ endpoint: body.endpoint, p256dh: body.keys.p256dh, auth: body.keys.auth, userSub: session.sub, mailboxes: await allowedMailboxes(), tenant: tid });
     return json(201, { ok: true });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/tenant') {
+    const id = url.searchParams.get('id') ?? '';
+    if (!session) return redirect(at('/login'));
+    if (!tenants.some((x) => x.id === id)) return redirect(at('/'));
+    return redirect(at('/'), { 'set-cookie': ck('postify_tenant', id, { maxAge: LANG_TTL }) });
   }
 
   if (req.method === 'POST' && (url.pathname === '/address' || url.pathname === '/address/release' || url.pathname === '/channel')) {
@@ -161,16 +194,16 @@ export async function handleWeb(req, res, url, ctx) {
     const form = await readForm(req);
     if (!form) return redirect(at('/'));
     if (url.pathname === '/address/release') {
-      const [slug] = await store.slugsOwnedBy(session.sub);
-      if (slug) await store.releaseSlug(slug, session.sub);
+      const [slug] = await store.slugsOwnedBy(session.sub, tid);
+      if (slug) await store.releaseSlug(slug, session.sub, tid);
       return redirect(at('/'));
     }
     if (url.pathname === '/address') {
-      if (!session.canReserve) return redirect(at('/?err=nope'));
+      if (!current?.canReserve) return redirect(at('/?err=nope'));
       const slug = String(form.get('slug') ?? '').trim().toLowerCase();
       const problem = slugProblem(slug, cfg);
       if (problem) return redirect(at(`/?err=${problem}`));
-      const result = await store.reserveSlug(slug, session.sub);
+      const result = await store.reserveSlug(slug, session.sub, tid);
       audit({ at: new Date().toISOString(), event: 'slug_reserve', result });
       return redirect(at(result === 'ok' ? '/' : `/?err=${result}`));
     }
@@ -179,8 +212,8 @@ export async function handleWeb(req, res, url, ctx) {
     const channel = String(form.get('channel') ?? '');
     const action = String(form.get('action') ?? '');
     const flags = { mute: { muted: true }, unmute: { muted: false }, block: { blocked: true }, unblock: { blocked: false } }[action];
-    if (flags && validChannel(channel) && (await store.slugOwner(slug)) === session.sub) {
-      await store.setChannelFlags(slug, channel, flags);
+    if (flags && validChannel(channel) && (await store.slugOwner(slug, tid)) === session.sub) {
+      await store.setChannelFlags(slug, channel, flags, tid);
     }
     return redirect(at(`/mailbox/${encodeURIComponent(slug)}?channel=${encodeURIComponent(channel)}`));
   }
@@ -191,24 +224,28 @@ export async function handleWeb(req, res, url, ctx) {
     if (!session) {
       return send(200, P({ title: t(lang, 'signIn'), lang, body: `<h1>${esc(t(lang, 'appName'))}</h1><p>${esc(t(lang, 'loginPrompt'))}</p><p><a class="button" href="${at('/login')}">${esc(t(lang, 'signIn'))}</a></p>` }));
     }
-    const owned = await store.slugsOwnedBy(session.sub);
+    const owned = await store.slugsOwnedBy(session.sub, tid);
     const rows = [];
-    for (const m of [...session.mailboxes, ...owned]) {
-      const count = (await store.list({ mailboxes: [m], mailbox: m, limit: 200 })).length;
+    for (const m of [...(current?.mailboxes ?? []), ...owned]) {
+      const count = (await store.list({ mailboxes: [m], mailbox: m, limit: 200, tenant: tid })).length;
       rows.push(`<li><a href="${at('/mailbox/' + encodeURIComponent(m))}">${esc(m)}</a> <span class="muted">${esc(t(lang, 'messagesCount', count))}</span></li>`);
     }
+    // Several tenants: a switcher. Each link sets the tenant cookie and returns here.
+    const switcher = tenants.length > 1
+      ? `<nav class="tenants" aria-label="${esc(t(lang, 'tenantsTitle'))}"><p>${tenants.map((x) => `<a href="${at('/tenant?id=' + encodeURIComponent(x.id))}" class="chip${x.id === tid ? ' active' : ''}">${esc(x.id)}</a>`).join(' ')}</p></nav>`
+      : '';
     const err = url.searchParams.get('err');
     const errorText = err && ERRORS[err] ? `<p class="error">${esc(t(lang, ERRORS[err]))}</p>` : '';
     let addressBox = '';
     if (owned.length) {
-      addressBox = `<section class="address"><h2>${esc(t(lang, 'yourAddress'))}</h2><p><code>${esc(owned[0])}@${esc(cfg.domain)}</code></p><p class="muted">${esc(t(lang, 'addressHelp'))}</p><form method="post" action="${at('/address/release')}" class="inline"><button type="submit" class="secondary">${esc(t(lang, 'addressRelease'))}</button></form></section>`;
-    } else if (session.canReserve) {
-      addressBox = `<section class="address"><h2>${esc(t(lang, 'reserveTitle'))}</h2><p class="muted">${esc(t(lang, 'reserveHelp', cfg.domain))}</p>${errorText}<form method="post" action="${at('/address')}" class="search"><input type="text" name="slug" required maxlength="32" pattern="[a-z0-9][a-z0-9-]*[a-z0-9]" placeholder="${esc(t(lang, 'slugPlaceholder'))}" aria-label="${esc(t(lang, 'slugLabel'))}"><button type="submit">${esc(t(lang, 'reserve'))}</button></form></section>`;
+      addressBox = `<section class="address"><h2>${esc(t(lang, 'yourAddress'))}</h2><p><code>${esc(owned[0])}@${esc(tenantRow?.domain ?? cfg.domain)}</code></p><p class="muted">${esc(t(lang, 'addressHelp'))}</p><form method="post" action="${at('/address/release')}" class="inline"><button type="submit" class="secondary">${esc(t(lang, 'addressRelease'))}</button></form></section>`;
+    } else if (current?.canReserve) {
+      addressBox = `<section class="address"><h2>${esc(t(lang, 'reserveTitle'))}</h2><p class="muted">${esc(t(lang, 'reserveHelp', tenantRow?.domain ?? cfg.domain))}</p>${errorText}<form method="post" action="${at('/address')}" class="search"><input type="text" name="slug" required maxlength="32" pattern="[a-z0-9][a-z0-9-]*[a-z0-9]" placeholder="${esc(t(lang, 'slugPlaceholder'))}" aria-label="${esc(t(lang, 'slugLabel'))}"><button type="submit">${esc(t(lang, 'reserve'))}</button></form></section>`;
     }
     const pushBox = notifier.enabled
       ? `<p><button type="button" id="push-enable" hidden data-done="${esc(t(lang, 'notificationsDone'))}" data-denied="${esc(t(lang, 'notificationsDenied'))}" data-unavailable="${esc(t(lang, 'notificationsUnavailable'))}" data-failed="${esc(t(lang, 'notificationsFailed'))}">${esc(t(lang, 'notificationsOn'))}</button> <span id="push-status" class="muted"></span></p>`
       : '';
-    return send(200, P({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${addressBox}${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
+    return send(200, P({ title: t(lang, 'mailboxes'), lang, user: true, push: notifier.enabled, body: `<h1>${esc(t(lang, 'mailboxes'))}</h1>${switcher}${addressBox}${pushBox}<ul class="mailboxes">${rows.join('')}</ul>` }));
   }
 
   if (!session) {
@@ -227,12 +264,12 @@ export async function handleWeb(req, res, url, ctx) {
     const chParam = url.searchParams.get('channel');
     const channel = chParam === null ? undefined : chParam === '' ? '' : validChannel(chParam) ? chParam : '__none__';
     const items = q
-      ? await store.search({ query: q, mailboxes: [name], mailbox: name, channel, limit: 100 })
-      : await store.list({ mailboxes: [name], mailbox: name, channel, limit: 100 });
-    const isOwner = (await store.slugOwner(name)) === session.sub;
+      ? await store.search({ query: q, mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid })
+      : await store.list({ mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid });
+    const isOwner = (await store.slugOwner(name, tid)) === session.sub;
     let channelBox = '';
     if (isOwner) {
-      const chans = await store.channelsFor(name);
+      const chans = await store.channelsFor(name, tid);
       const chip = (href, label, active) => `<a href="${at(href)}" class="chip${active ? ' active' : ''}">${esc(label)}</a>`;
       const links = [chip(`/mailbox/${encodeURIComponent(name)}`, t(lang, 'channelAll'), channel === undefined), chip(`/mailbox/${encodeURIComponent(name)}?channel=`, t(lang, 'channelInbox'), channel === '')];
       for (const c of chans) {
@@ -248,7 +285,7 @@ export async function handleWeb(req, res, url, ctx) {
       channelBox = `<nav class="channels" aria-label="${esc(t(lang, 'channelsTitle'))}"><h2>${esc(t(lang, 'channelsTitle'))}</h2><p>${links.join(' ')}</p>${controls}</nav>`;
     }
     const rows = items.map((m) => `<tr><td><a href="${at('/message/' + esc(m.id))}">${esc(m.subject || t(lang, 'noSubject'))}</a></td><td>${esc(m.from)}</td><td>${esc(m.receivedAt.slice(0, 16).replace('T', ' '))}</td></tr>`).join('');
-    const body = `<h1>${esc(name)}${isOwner ? ` <span class="muted">${esc(name)}@${esc(cfg.domain)}</span>` : ''}</h1>
+    const body = `<h1>${esc(name)}${isOwner ? ` <span class="muted">${esc(name)}@${esc(tenantRow?.domain ?? cfg.domain)}</span>` : ''}</h1>
 ${channelBox}
 <form method="get" action="${at('/mailbox/' + encodeURIComponent(name))}" class="search"><input type="search" name="q" value="${esc(q)}" placeholder="${esc(t(lang, 'searchPlaceholder'))}" maxlength="200"><button type="submit">${esc(t(lang, 'search'))}</button></form>
 <table><thead><tr><th>${esc(t(lang, 'subject'))}</th><th>${esc(t(lang, 'from'))}</th><th>${esc(t(lang, 'received'))}</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="muted">${esc(t(lang, 'noMessages'))}</td></tr>`}</tbody></table>
@@ -258,7 +295,7 @@ ${channelBox}
 
   if (url.pathname.startsWith('/message/')) {
     const id = url.pathname.slice('/message/'.length);
-    const m = /^[0-9a-f-]{36}$/i.test(id) ? await store.get(id, await allowedMailboxes()) : null;
+    const m = /^[0-9a-f-]{36}$/i.test(id) ? await store.get(id, await allowedMailboxes(), tid) : null;
     if (!m) return notFound();
     const text = m.text || m.markdown || '';
     const atts = m.attachments.length

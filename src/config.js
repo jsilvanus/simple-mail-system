@@ -8,6 +8,10 @@ import { validChannel } from './routing.js';
  */
 export function loadConfig(env = process.env) {
   const domain = required(env, 'MAIL_DOMAIN').toLowerCase();
+  // The id of the MAIL_DOMAIN tenant. Set it to the group's tenant name (e.g. a parish) so that
+  // members of that group belong to this tenant; the default 'default' suits a single-domain setup.
+  const defaultTenantId = (env.DEFAULT_TENANT_ID || 'default').trim();
+  if (!TENANT_ID.test(defaultTenantId)) throw new Error('DEFAULT_TENANT_ID must be a-z, 0-9, dash');
   const retentionDays = positiveNumber(env, 'RETENTION_DAYS');
   const spamThreshold = positiveNumber(env, 'SPAM_THRESHOLD');
   // STORE=memory is for local runs and tests only; production uses Postgres.
@@ -23,10 +27,19 @@ export function loadConfig(env = process.env) {
     brevoWebhookToken: required(env, 'BREVO_WEBHOOK_TOKEN'),
     brevoApiKey: env.BREVO_API_KEY || '',
     routes: withSecrets(parseRoutes(env.MAIL_ROUTES || '[]'), env),
-    mcpTokens: parseTokens(env.MCP_TOKENS || '[]'),
+    mcpTokens: parseTokens(env.MCP_TOKENS || '[]').map((t) => ({ ...t, tenant: t.tenant ?? defaultTenantId })),
     slugMinLength: optionalInt(env, 'SLUG_MIN_LENGTH', 3),
     maxChannelsPerSlug: optionalInt(env, 'MAX_CHANNELS_PER_SLUG', 50),
     reservedNames: (env.RESERVED_NAMES || '').split(',').map((n) => n.trim().toLowerCase()).filter(Boolean),
+    // Tenants: the single-domain settings are the 'default' tenant; TENANTS adds more.
+    defaultTenantId,
+    tenants: [
+      { id: defaultTenantId, domain, spamThreshold, retentionDays },
+      ...parseTenants(env.TENANTS || '[]', { spamThreshold, retentionDays, domain, defaultId: defaultTenantId }),
+    ],
+    // Groups look like parish/<tenant>[/...]; the first capture is the tenant id.
+    tenantGroupPattern: new RegExp(env.TENANT_GROUP_PATTERN || '^parish/([a-z0-9-]+)(?:/|$)'),
+    // Optional: members of this group may reserve; '{tenant}' is replaced by the tenant id.
     slugReserveGroup: (env.SLUG_RESERVE_GROUP || '').trim(),
     maxAttachmentBytes: Number(env.MAX_ATTACHMENT_BYTES || 10 * 1024 * 1024),
     port: Number(env.PORT || 3000),
@@ -37,6 +50,36 @@ function required(env, name) {
   const value = env[name];
   if (!value || !value.trim()) throw new Error(`${name} is required`);
   return value.trim();
+}
+
+const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+/**
+ * TENANTS: JSON array of { "id": "...", "domain": "...", "spamThreshold": 5, "retentionDays": 14 }.
+ * Every tenant has its own mail domain. Ids are lower-case letters, digits and dashes, and
+ * 'default' is reserved for the MAIL_DOMAIN tenant.
+ */
+export function parseTenants(raw, defaults) {
+  const list = JSON.parse(raw);
+  if (!Array.isArray(list)) throw new Error('TENANTS must be a JSON array');
+  const seen = new Set([defaults.defaultId ?? 'default']);
+  const domains = new Set([defaults.domain]);
+  return list.map((t) => {
+    if (!t || typeof t.id !== 'string' || !TENANT_ID.test(t.id) || t.id === (defaults.defaultId ?? 'default')) {
+      throw new Error('each TENANTS entry needs an "id" (a-z, 0-9, dash; not the MAIL_DOMAIN tenant id)');
+    }
+    if (typeof t.domain !== 'string' || !t.domain) throw new Error(`tenant ${t.id} needs a "domain"`);
+    const domain = t.domain.toLowerCase();
+    if (seen.has(t.id) || domains.has(domain)) throw new Error(`tenant ${t.id}: id and domain must be unique`);
+    seen.add(t.id);
+    domains.add(domain);
+    return {
+      id: t.id,
+      domain,
+      spamThreshold: t.spamThreshold ?? defaults.spamThreshold,
+      retentionDays: t.retentionDays ?? defaults.retentionDays,
+    };
+  });
 }
 
 function optionalInt(env, name, def) {
@@ -94,7 +137,7 @@ export function withSecrets(routes, env) {
 }
 
 /**
- * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."], "channel": "optional" }.
+ * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."], "channel": "optional", "tenant": "optional, default" }.
  * With "channel", the token reads only that channel of its mailboxes.
  * Only hashes are configured; the raw token is given to the client once, outside this service.
  * @param {string} raw
@@ -109,7 +152,10 @@ export function parseTokens(raw) {
     if (t.channel !== undefined && !validChannel(t.channel)) {
       throw new Error('MCP_TOKENS "channel" must be a channel name (a-z, 0-9, dash)');
     }
-    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String), channel: t.channel };
+    if (t.tenant !== undefined && (typeof t.tenant !== 'string' || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(t.tenant))) {
+      throw new Error('MCP_TOKENS "tenant" must be a tenant id');
+    }
+    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String), channel: t.channel, tenant: t.tenant };
   });
 }
 
