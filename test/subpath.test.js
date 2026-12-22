@@ -70,7 +70,11 @@ test('login redirects to the provider and the cookies stay on /', async () => {
     const res = await fetch(`${env.base}/postify/login`, { redirect: 'manual' });
     assert.equal(res.status, 302);
     assert.ok(res.headers.get('location').startsWith(env.oidc.issuer));
-    assert.match(res.headers.getSetCookie().find((c) => c.startsWith('pf_tx=')), /Path=\//);
+    const tx = res.headers.getSetCookie().find((c) => c.startsWith('postify_tx='));
+    assert.ok(tx, 'transaction cookie is named for this app');
+    assert.match(tx, /Path=\/postify(;|$)/);
+    assert.match(tx, /HttpOnly/);
+    assert.match(tx, /SameSite=Lax/);
   } finally {
     await env.close();
   }

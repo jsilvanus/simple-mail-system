@@ -50,7 +50,7 @@ await new Promise((r) => app.listen(0, '127.0.0.1', r));
 const port = app.address().port;
 cfg.publicUrl = `http://localhost:${port}`;
 const base = `http://127.0.0.1:${port}`;
-const cookie = `pf_session=${signValue({ sub: 'screenshot-user', mailboxes: ['example-lists', 'news'] }, SECRET, 3600)}`;
+const cookie = `postify_session=${signValue({ sub: 'screenshot-user', mailboxes: ['example-lists', 'news'] }, SECRET, 3600)}`;
 
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const shots = [
@@ -64,7 +64,7 @@ const shots = [
 const results = [];
 for (const s of shots) {
   const context = await browser.newContext({ viewport: { width: s.vw, height: s.vh }, deviceScaleFactor: 2, serviceWorkers: 'block' });
-  if (s.auth) await context.addCookies([{ name: 'pf_session', value: cookie.split('=')[1], url: base }]);
+  if (s.auth) await context.addCookies([{ name: 'postify_session', value: cookie.split('=')[1], url: base }]);
   const page = await context.newPage();
   const blocked = [];
   page.on('console', (m) => { if (m.type() === 'error') blocked.push(m.text()); });

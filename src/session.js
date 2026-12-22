@@ -51,9 +51,9 @@ export function parseCookies(header = '') {
   return out;
 }
 
-/** Set-Cookie value. Secure when the public URL is https. */
-export function cookieHeader(name, value, { maxAge, secure }) {
-  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`];
+/** Set-Cookie value. Scoped to `path` (the app's own path on a shared host); Secure when the public URL is https. */
+export function cookieHeader(name, value, { maxAge, secure, path = '/' }) {
+  const parts = [`${name}=${encodeURIComponent(value)}`, `Path=${path}`, 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`];
   if (secure) parts.push('Secure');
   return parts.join('; ');
 }

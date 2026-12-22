@@ -75,7 +75,7 @@ const STRINGS = {
   },
 };
 
-/** Language from the pf_lang cookie; Finnish unless English was chosen. */
+/** Language from the postify_lang cookie; Finnish unless English was chosen. */
 export function langFrom(cookieValue) {
   return cookieValue === 'en' ? 'en' : DEFAULT_LANG;
 }

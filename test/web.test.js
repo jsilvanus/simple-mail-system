@@ -54,10 +54,10 @@ const cookieOf = (res, name) => {
 async function signIn(env, groups = ['parish-a']) {
   const login = await fetch(`${env.base}/login`, { redirect: 'manual' });
   const loc = new URL(login.headers.get('location'));
-  const tx = cookieOf(login, 'pf_tx');
+  const tx = cookieOf(login, 'postify_tx');
   const code = env.oidc.issue({ nonce: loc.searchParams.get('nonce'), challenge: loc.searchParams.get('code_challenge'), groups });
   const cb = await fetch(`${env.base}/callback?code=${code}&state=${loc.searchParams.get('state')}`, { redirect: 'manual', headers: { cookie: tx } });
-  return { status: cb.status, session: cookieOf(cb, 'pf_session'), location: cb.headers.get('location') };
+  return { status: cb.status, session: cookieOf(cb, 'postify_session'), location: cb.headers.get('location') };
 }
 
 const msg = (over = {}) => ({
@@ -77,7 +77,7 @@ test('login: PKCE S256, state and nonce are sent; callback signs a session cooki
     const r = await signIn(env);
     assert.equal(r.status, 302);
     assert.equal(r.location, '/');
-    assert.match(r.session, /^pf_session=/);
+    assert.match(r.session, /^postify_session=/);
   } finally {
     await env.close();
   }
@@ -87,12 +87,12 @@ test('callback: wrong state is rejected', async () => {
   const env = await setup();
   try {
     const login = await fetch(`${env.base}/login`, { redirect: 'manual' });
-    const tx = cookieOf(login, 'pf_tx');
+    const tx = cookieOf(login, 'postify_tx');
     const loc = new URL(login.headers.get('location'));
     const code = env.oidc.issue({ nonce: loc.searchParams.get('nonce'), challenge: loc.searchParams.get('code_challenge'), groups: ['parish-a'] });
     const cb = await fetch(`${env.base}/callback?code=${code}&state=forged`, { redirect: 'manual', headers: { cookie: tx } });
     assert.equal(cb.status, 400);
-    assert.equal(cookieOf(cb, 'pf_session'), null);
+    assert.equal(cookieOf(cb, 'postify_session'), null);
   } finally {
     await env.close();
   }
@@ -114,12 +114,12 @@ test('pages: mailbox list, scoped mailbox, message view, escaped subject and tex
   try {
     env.store.insert(msg({ subject: '<img src=x onerror=alert(1)>', text: '<script>alert(2)</script> rivi' }));
     env.store.insert(msg({ mailbox: 'other-list', subject: 'Ei sinun' }));
-    const session = `pf_session=${signValue({ sub: 'user-1', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
+    const session = `postify_session=${signValue({ sub: 'user-1', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
 
     const home = await fetch(`${env.base}/`, { headers: { cookie: session } });
     const homeHtml = await home.text();
     assert.match(homeHtml, /example-lists/);
-    const enHome = await fetch(`${env.base}/`, { headers: { cookie: `${session}; pf_lang=en` } });
+    const enHome = await fetch(`${env.base}/`, { headers: { cookie: `${session}; postify_lang=en` } });
     assert.match(await enHome.text(), /Mailboxes/);
     assert.equal(homeHtml.includes('other-list'), false);
     assert.equal(home.headers.get('content-security-policy'), CSP);
@@ -155,7 +155,7 @@ test('pages: no session means sign-in page, protected pages redirect to login, t
     const box = await fetch(`${env.base}/mailbox/example-lists`, { redirect: 'manual' });
     assert.equal(box.status, 302);
     assert.equal(box.headers.get('location'), '/login');
-    const forged = `pf_session=${signValue({ sub: 'x', mailboxes: ['example-lists'] }, 'y'.repeat(40), 3600)}`;
+    const forged = `postify_session=${signValue({ sub: 'x', mailboxes: ['example-lists'] }, 'y'.repeat(40), 3600)}`;
     const home2 = await fetch(`${env.base}/`, { headers: { cookie: forged } });
     assert.match(await home2.text(), /Kirjaudu sisään/);
   } finally {
@@ -167,7 +167,7 @@ test('search is scoped to the session mailboxes', async () => {
   const env = await setup();
   try {
     env.store.insert(msg({ subject: 'Lista ilmoittautuu', text: 'kevät' }));
-    const session = `pf_session=${signValue({ sub: 'u', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
+    const session = `postify_session=${signValue({ sub: 'u', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
     const hit = await (await fetch(`${env.base}/mailbox/example-lists?q=ilmoittautuu`, { headers: { cookie: session } })).text();
     assert.match(hit, /Lista ilmoittautuu/);
     const miss = await (await fetch(`${env.base}/mailbox/example-lists?q=nothing-here`, { headers: { cookie: session } })).text();
@@ -188,7 +188,7 @@ test('push: subscribe needs a session and a same-origin request; new mail sends 
   };
   const env = await setup({ sender });
   try {
-    const session = `pf_session=${signValue({ sub: 'user-1', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
+    const session = `postify_session=${signValue({ sub: 'user-1', mailboxes: ['example-lists'] }, SECRET, 3600)}`;
     const origin = new URL(env.cfg.publicUrl).origin;
     const body = JSON.stringify({ endpoint: 'https://push.example.org/ok', keys: { p256dh: 'p', auth: 'a' } });
     const post = (headers, b = body) => fetch(`${env.base}/push/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: b });
