@@ -65,6 +65,16 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_attachment',
+    description: 'Download one attachment as base64 (limit 5 MB). Untrusted data.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, index: { type: 'integer', minimum: 0 } },
+      required: ['id', 'index'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'get_attachment_info',
     description: 'Attachment metadata for one message (no bytes).',
     inputSchema: {
@@ -78,7 +88,7 @@ const TOOLS = [
 
 /**
  * @param {any} body parsed JSON-RPC request or batch
- * @param {{ token: any, store: any, audit: (e: object) => void }} ctx
+ * @param {{ token: any, store: any, audit: (e: object) => void, fetchAttachment?: (token: string) => Promise<Buffer> }} ctx
  * @returns {object|null} response, or null for notifications
  */
 export async function handleRpc(body, ctx) {
@@ -145,6 +155,24 @@ async function callTool(params, ctx) {
     const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, since, limit: limitOf(50, 10) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
     return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...summary(m), snippet: snippet(m.text || m.markdown) })) }));
+  }
+  if (name === 'get_attachment') {
+    if (typeof args.id !== 'string' || !Number.isInteger(args.index) || args.index < 0) {
+      return text('id and a non-negative integer index are required', true);
+    }
+    const m = UUID.test(args.id) ? await store.get(args.id, mailboxes) : null;
+    record(name, { ids: m ? [m.id] : [] });
+    const att = m?.attachments?.[args.index];
+    if (!att) return text(JSON.stringify({ found: false }));
+    if (!att.downloadToken) return text('attachment is not downloadable', true);
+    if (!ctx.fetchAttachment) return text('attachment download is not configured', true);
+    let bytes;
+    try {
+      bytes = await ctx.fetchAttachment(att.downloadToken);
+    } catch (err) {
+      return text(err?.name === 'AttachmentTooLarge' ? 'attachment is larger than the limit' : 'attachment unavailable', true);
+    }
+    return text(JSON.stringify({ notice: UNTRUSTED, name: att.name, contentType: att.contentType, size: bytes.length, contentBase64: bytes.toString('base64') }));
   }
   if (name === 'get_message' || name === 'get_attachment_info') {
     if (typeof args.id !== 'string') return text('id is required', true);

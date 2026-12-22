@@ -159,5 +159,5 @@ test('MCP: requests without id get no response; tools/list is read-only', async 
   const ctx = { token: cfg.mcpTokens[0], store: new MemoryStore(), audit() {} };
   assert.equal(await handleRpc({ jsonrpc: '2.0', method: 'tools/list' }, ctx), null);
   const out = await handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, ctx);
-  assert.deepEqual(out.result.tools.map((t) => t.name), ['list_messages', 'search_messages', 'get_message', 'get_attachment_info']);
+  assert.deepEqual(out.result.tools.map((t) => t.name), ['list_messages', 'search_messages', 'get_message', 'get_attachment', 'get_attachment_info']);
 });
