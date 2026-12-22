@@ -36,6 +36,9 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `TENANT_ATTACHMENT_QUOTA_BYTES` | no | Total stored attachment bytes per tenant. `0` (default) = unlimited. A `TENANTS` entry may set `attachmentQuotaBytes`. |
 | `APP_SECRET_KEY` | with apps | 32 bytes, base64. Encrypts each app's forward secret (AES-256-GCM). Generate with `openssl rand -base64 32`. Keep it out of the repo. |
 | `APP_ADMIN_GROUP` | no | Members of this group may manage the apps of a tenant (`/apps`). `{tenant}` is replaced by the tenant id. Unset = nobody. |
+| `APP_TOKEN_AUDIENCE` | no | Turns on access tokens from an identity provider for apps (see "Tokens from an identity provider"). The resource the token is issued for, recommended `<PUBLIC_URL>/mcp`. Must not be `OIDC_CLIENT_ID`. Unset = off. |
+| `APP_TOKEN_ISSUER` | with `APP_TOKEN_AUDIENCE` | Issuer of the app tokens. Default `OIDC_ISSUER`. Must be https (http only for localhost). |
+| `APP_TOKEN_SCOPE` | no | The scope an app token must carry, one scope with no spaces. Default `mail:read`. |
 | `S3_BUCKET` | no | Bucket for attachment copies. Unset = attachments are read from Brevo while it keeps them. |
 | `S3_REGION` | no | Default `us-east-1`. |
 | `S3_ENDPOINT` | no | Needed for S3-compatible stores (VersityGW, MinIO, Hetzner Object Storage). |
@@ -77,9 +80,37 @@ Retention deletes the copies of the messages it removes.
 
 An app owns an address `<app>[+channel]@<domain>` in its tenant. A person cannot reserve that slug, and an app cannot take a slug someone has used. An app's mail is stored under the app and forwarded to it, signed with the app's own secret. The channel travels with the message; the app decides what a channel means.
 
-Admins (`APP_ADMIN_GROUP`) manage apps at `/apps`: add an app, set its forward address and secret, create or revoke API keys. A key is shown once and stored only as a hash. An app's key connects to `/mcp` and reads only that app's mail. Forward secrets are stored encrypted with `APP_SECRET_KEY`, so back that key up with the database: without it the stored secrets cannot be read.
+Admins (`APP_ADMIN_GROUP`) manage apps at `/apps`: add an app, set its forward address and secret, create or revoke API keys, and (with `APP_TOKEN_AUDIENCE`) link identity provider client IDs. A key is shown once and stored only as a hash. An app's key connects to `/mcp` and reads only that app's mail. Forward secrets are stored encrypted with `APP_SECRET_KEY`, so back that key up with the database: without it the stored secrets cannot be read.
 
 Environment routes (`MAIL_ROUTES`) keep working alongside apps.
+
+### Tokens from an identity provider
+
+An app may also call `/mcp` with a short-lived access token from the identity provider instead of an API key. It is off unless `APP_TOKEN_AUDIENCE` is set. Then, on `/apps`, an admin links the app's client ID to the app (the box "Identity provider client IDs"). The app then reads the same mail as with its key: only its own app, in its own tenant.
+
+What Postify checks on each token: a JWT (RS256 or ES256) with `typ` `at+jwt`, issuer `APP_TOKEN_ISSUER`, audience `APP_TOKEN_AUDIENCE`, `exp`, `iat` (not older than one hour, 30 s clock tolerance), `sub` equal to `client_id` (a person's or agent's token is refused), and the scope `APP_TOKEN_SCOPE` in its `scope` string. The signature is checked against the issuer's keys. A token that fails any check gets the same 401 as an unknown key. The client ID must be linked to an app; an unlinked client gets 401.
+
+To set it up at the provider:
+
+1. Create a client with the `client_credentials` grant and secret authentication. Give it the scope `mail:read`.
+2. Set `APP_TOKEN_AUDIENCE=<PUBLIC_URL>/mcp` in Postify (the provider must issue the token for that resource).
+3. On `/apps`, link the client ID to the app.
+
+```sh
+# the app asks the provider for a token (client credentials, resource = the audience)
+TOKEN=$(curl -s https://id.example.org/token \
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -d grant_type=client_credentials \
+  -d scope=mail:read \
+  -d resource=https://postify.example.org/mcp | jq -r .access_token)
+
+# then call /mcp with it
+curl -s https://postify.example.org/mcp \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_messages","arguments":{}}}'
+```
+
+The app fetches a new token before the old one expires. Unlinking a client on `/apps` stops it at once. Disabling the client at the provider stops it when its last token expires. Postify finds the provider's keys on first use, not at startup: when the provider cannot be reached, `/mcp` answers 503 with `Retry-After: 10` and waits 10 s before trying again. The app keys and `MCP_TOKENS` keep working as before.
 
 ## Forwarding to apps
 

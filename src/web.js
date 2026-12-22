@@ -31,6 +31,9 @@ const TX_TTL = 10 * 60;
 const LANG_TTL = 365 * 24 * 60 * 60;
 const STATIC = fileURLToPath(new URL('../static/', import.meta.url));
 const TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+// An identity provider's client id: letters, digits, dot, underscore, hyphen.
+const CLIENT_ID_PATTERN = '[A-Za-z0-9][A-Za-z0-9._-]{0,99}';
+const CLIENT_ID = new RegExp(`^${CLIENT_ID_PATTERN}$`);
 
 /** Mailboxes for a set of group claims, from WEB_GROUP_MAILBOXES. */
 export function mailboxesForClaims(claims, cfg) {
@@ -223,13 +226,15 @@ export async function handleWeb(req, res, url, ctx) {
   }
 
   // Apps: the admins of a tenant manage its apps here. A new API key is shown once; a forward secret is never shown.
-  const appNotices = ['appBadSlug', 'appBadUrl', 'appNoSecretKey', 'appTaken', 'appAdded', 'appSaved', 'appKeyRevoked', 'appNotFound'];
+  const appNotices = ['appBadSlug', 'appBadUrl', 'appNoSecretKey', 'appTaken', 'appAdded', 'appSaved', 'appKeyRevoked', 'appNotFound', 'appClientBadId', 'appClientTaken', 'appClientLinked', 'appClientUnlinked'];
   if (url.pathname === '/apps' || url.pathname.startsWith('/apps/')) {
     if (!session) return redirect(at('/login'));
     if (!current?.appAdmin) return notFound();
     const isPost = req.method === 'POST';
     if (!isPost && url.pathname !== '/apps') return notFound();
     if (isPost && !sameOrigin(req, cfg.publicUrl)) return notFound();
+    // Client IDs are only for apps when APP_TOKEN_AUDIENCE is set.
+    if (isPost && url.pathname.startsWith('/apps/client') && !cfg.appTokens) return notFound();
     const form = isPost ? await readForm(req) : null;
     if (isPost && !form) return redirect(at('/apps'));
     let notice = url.searchParams.get('n');
@@ -264,6 +269,16 @@ export async function handleWeb(req, res, url, ctx) {
         }
       } else if (url.pathname === '/apps/key/revoke') {
         notice = (await store.appKeyRevoke(tid, slug, String(form.get('id') ?? ''))) ? 'appKeyRevoked' : 'appNotFound';
+      } else if (url.pathname === '/apps/client') {
+        const clientId = String(form.get('clientId') ?? '').trim();
+        if (!CLIENT_ID.test(clientId)) notice = 'appClientBadId';
+        else {
+          const result = await store.appClientLink(tid, slug, clientId);
+          notice = { ok: 'appClientLinked', taken: 'appClientTaken', 'not-found': 'appNotFound' }[result];
+        }
+      } else if (url.pathname === '/apps/client/unlink') {
+        const clientId = String(form.get('clientId') ?? '').trim();
+        notice = (await store.appClientUnlink(tid, slug, clientId)) ? 'appClientUnlinked' : 'appNotFound';
       } else {
         return notFound();
       }
@@ -275,11 +290,18 @@ export async function handleWeb(req, res, url, ctx) {
     for (const a of apps) {
       const keys = await store.appKeysFor(tid, a.slug);
       const slugField = `<input type="hidden" name="slug" value="${esc(a.slug)}">`;
+      const clientsBox = cfg.appTokens
+        ? `<h3>${esc(t(lang, 'appClientsTitle'))}</h3>
+<p class="muted">${esc(t(lang, 'appClientsHelp'))}</p>
+<ul>${(await store.appClientsFor(tid, a.slug)).map((c) => `<li><code>${esc(c.clientId)}</code> <span class="muted">${esc(c.createdAt.slice(0, 16).replace('T', ' '))}</span> <form method="post" action="${at('/apps/client/unlink')}" class="inline">${slugField}<input type="hidden" name="clientId" value="${esc(c.clientId)}"><button type="submit">${esc(t(lang, 'appClientUnlink'))}</button></form></li>`).join('') || `<li class="muted">${esc(t(lang, 'appNoClients'))}</li>`}</ul>
+<form method="post" action="${at('/apps/client')}" class="inline">${slugField}<label>${esc(t(lang, 'appClientLabel'))} <input name="clientId" maxlength="100" pattern="${CLIENT_ID_PATTERN}" required></label> <button type="submit">${esc(t(lang, 'appClientLink'))}</button></form>`
+        : '';
       items.push(`<section>
 <h2>${esc(a.name)} <code>${esc(a.slug)}</code></h2>
 <p class="muted">${esc(a.forwardUrl || t(lang, 'appNoForward'))}</p>
 <form method="post" action="${at('/apps/forward')}">${slugField}<label>${esc(t(lang, 'appForwardUrl'))} <input name="forwardUrl" type="url" value="${esc(a.forwardUrl)}"></label> <label>${esc(t(lang, 'appForwardSecret'))} <input name="forwardSecret" type="password" autocomplete="new-password"></label> <button type="submit">${esc(t(lang, 'appSave'))}</button></form>
 <form method="post" action="${at('/apps/key')}" class="inline">${slugField}<label>${esc(t(lang, 'appKeyLabel'))} <input name="label" maxlength="60"></label> <button type="submit">${esc(t(lang, 'appNewKey'))}</button></form>
+${clientsBox}
 <ul>${keys.map((k) => `<li>${esc(k.label)} <span class="muted">${esc(k.createdAt.slice(0, 16).replace('T', ' '))}${k.revokedAt ? ` · ${esc(t(lang, 'appRevoked'))}` : ` <form method="post" action="${at('/apps/key/revoke')}" class="inline">${slugField}<input type="hidden" name="id" value="${esc(k.id)}"><button type="submit">${esc(t(lang, 'appRevoke'))}</button></form>`}</span></li>`).join('') || `<li class="muted">${esc(t(lang, 'appNoKeys'))}</li>`}</ul>
 </section>`);
     }
