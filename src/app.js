@@ -7,6 +7,7 @@ import { checkBearer, handleWebhook } from './brevo.js';
 import { normalizeItem } from './normalize.js';
 import { resolveMailboxes } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
+import { forwardMessage } from './forward.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 
@@ -16,7 +17,7 @@ export const stdoutAudit = (e) => process.stdout.write(`${JSON.stringify({ audit
 /**
  * @param {{ cfg: any, store: any, audit?: (e: object) => void }} deps
  */
-export function createApp({ cfg, store, audit = stdoutAudit }) {
+export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMessage }) {
   const handleInbound = (msg) => {
     const mailboxes = resolveMailboxes(msg.recipients, cfg);
     if (mailboxes.length === 0) {
@@ -24,10 +25,25 @@ export function createApp({ cfg, store, audit = stdoutAudit }) {
       return { status: 'dropped' };
     }
     const quarantined = msg.spamScore !== null && msg.spamScore > cfg.spamThreshold;
-    const results = mailboxes.map((mailbox) =>
+    const results = mailboxes.map((mailbox) => {
       // Each copy gets its own server id; the dedupe key is (mailbox, providerId).
-      store.insert({ ...msg, id: randomUUID(), mailbox, quarantined }),
-    );
+      const id = randomUUID();
+      const result = store.insert({ ...msg, id, mailbox, quarantined });
+      const route = cfg.routes.find((r) => r.mailbox === mailbox && r.forward);
+      if (result === 'stored' && route && !quarantined) {
+        // Fire and forget: the message is already stored, so Brevo gets its 200 now.
+        Promise.resolve()
+          .then(() =>
+            forward(
+              { url: route.forward, keyId: route.keyId, secret: route.secret },
+              { mailbox, message: publicMessage({ ...msg, id, mailbox }) },
+              { audit },
+            ),
+          )
+          .catch(() => {});
+      }
+      return result;
+    });
     audit({ at: new Date().toISOString(), event: 'inbound', mailboxes: mailboxes.length, result: results.includes('stored') ? 'stored' : 'duplicate', quarantined });
     return { status: results.includes('stored') ? 'stored' : 'duplicate' };
   };
@@ -85,6 +101,23 @@ export function createApp({ cfg, store, audit = stdoutAudit }) {
 function send(res, status, body, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers });
   res.end(JSON.stringify(body));
+}
+
+/** What an app receives: no internal fields, no download tokens. */
+export function publicMessage(m) {
+  return {
+    id: m.id,
+    providerId: m.providerId,
+    from: m.from,
+    recipients: m.recipients,
+    subject: m.subject,
+    text: m.text,
+    markdown: m.markdown,
+    spamScore: m.spamScore,
+    receivedAt: m.receivedAt,
+    sentAt: m.sentAt,
+    attachments: m.attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size })),
+  };
 }
 
 /** Resolves null when the body exceeds the limit. The rest is drained without buffering. */
