@@ -14,13 +14,13 @@
   btn.addEventListener('click', async () => {
     try {
       if ((await Notification.requestPermission()) !== 'granted') {
-        status.textContent = 'Notifications were not allowed.';
+        status.textContent = btn.dataset.denied;
         return;
       }
       const keyRes = await fetch('/push/key', { credentials: 'same-origin' });
       const { publicKey } = await keyRes.json();
       if (!publicKey) {
-        status.textContent = 'Notifications are not available here.';
+        status.textContent = btn.dataset.unavailable;
         return;
       }
       const reg = await navigator.serviceWorker.ready;
@@ -32,13 +32,13 @@
         body: JSON.stringify(sub.toJSON()),
       });
       if (res.ok) {
-        status.textContent = 'Notifications are on.';
+        status.textContent = btn.dataset.done;
         btn.hidden = true;
       } else {
-        status.textContent = 'Could not turn on notifications.';
+        status.textContent = btn.dataset.failed;
       }
     } catch {
-      status.textContent = 'Could not turn on notifications.';
+      status.textContent = btn.dataset.failed;
     }
   });
 })();

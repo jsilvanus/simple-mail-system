@@ -119,8 +119,12 @@ test('pages: mailbox list, scoped mailbox, message view, escaped subject and tex
     const home = await fetch(`${env.base}/`, { headers: { cookie: session } });
     const homeHtml = await home.text();
     assert.match(homeHtml, /example-lists/);
+    const enHome = await fetch(`${env.base}/`, { headers: { cookie: `${session}; pf_lang=en` } });
+    assert.match(await enHome.text(), /Mailboxes/);
     assert.equal(homeHtml.includes('other-list'), false);
     assert.equal(home.headers.get('content-security-policy'), CSP);
+    assert.match(homeHtml, /<html lang="fi">/);
+    assert.match(homeHtml, /Postilaatikot/);
     assert.match(CSP, /script-src 'self'/);
     assert.equal(CSP.includes('unsafe-inline'), false);
 
@@ -147,13 +151,13 @@ test('pages: no session means sign-in page, protected pages redirect to login, t
   const env = await setup();
   try {
     const home = await fetch(`${env.base}/`);
-    assert.match(await home.text(), /Sign in/);
+    assert.match(await home.text(), /Kirjaudu sisään/);
     const box = await fetch(`${env.base}/mailbox/example-lists`, { redirect: 'manual' });
     assert.equal(box.status, 302);
     assert.equal(box.headers.get('location'), '/login');
     const forged = `pf_session=${signValue({ sub: 'x', mailboxes: ['example-lists'] }, 'y'.repeat(40), 3600)}`;
     const home2 = await fetch(`${env.base}/`, { headers: { cookie: forged } });
-    assert.match(await home2.text(), /Sign in/);
+    assert.match(await home2.text(), /Kirjaudu sisään/);
   } finally {
     await env.close();
   }
@@ -197,7 +201,7 @@ test('push: subscribe needs a session and a same-origin request; new mail sends 
     // Only title and body go out, and the 410 subscription is removed.
     assert.equal(sent.length, 2);
     for (const s of sent) assert.deepEqual(Object.keys(s.payload).sort(), ['body', 'title']);
-    assert.equal(sent[0].payload.body, 'New mail in example-lists');
+    assert.equal(sent[0].payload.body, 'Uutta postia: example-lists');
     assert.equal(JSON.stringify(sent).includes('Tervehdys'), false);
     assert.equal((await env.store.subscriptionsFor('example-lists')).length, 1);
   } finally {
