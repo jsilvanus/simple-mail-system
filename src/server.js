@@ -5,12 +5,16 @@ import { loadConfig } from './config.js';
 import { MemoryStore } from './store.js';
 import { PgStore } from './store-pg.js';
 import { createApp, stdoutAudit } from './app.js';
+import { createNotifier } from './push.js';
+import { prepareOidc } from './web.js';
 
 const cfg = loadConfig();
 const store = cfg.store === 'memory' ? new MemoryStore() : new PgStore({ connectionString: cfg.databaseUrl });
 if (cfg.store === 'postgres') await store.ensureSchema();
 
-const app = createApp({ cfg, store });
+const web = cfg.web ? await prepareOidc(cfg) : null;
+const notifier = createNotifier({ store, vapid: cfg.vapid });
+const app = createApp({ cfg, store, web, notifier });
 
 async function purge() {
   try {
