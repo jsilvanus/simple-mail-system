@@ -4,6 +4,7 @@
 // (404/410) are removed.
 
 import webpush from 'web-push';
+import { DEFAULT_LANG, t } from './i18n.js';
 
 export const PUSH_TTL_SECONDS = 3600;
 
@@ -19,7 +20,7 @@ export function createNotifier({ store, vapid, sender = webpush }) {
     enabled: true,
     async newMail(mailbox, audit = () => {}) {
       const subs = await store.subscriptionsFor(mailbox);
-      const payload = JSON.stringify({ title: 'Postify', body: `New mail in ${mailbox}` });
+      const payload = JSON.stringify({ title: t(DEFAULT_LANG, 'pushTitle'), body: t(DEFAULT_LANG, 'pushBody', mailbox) });
       await Promise.all(
         subs.map(async (s) => {
           try {

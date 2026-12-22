@@ -1,6 +1,8 @@
 // HTML helpers. Every value from mail or identity claims goes through esc().
 // Pages set a strict Content-Security-Policy: no inline script, no remote anything.
 
+import { t, LANGS } from './i18n.js';
+
 export function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
@@ -17,19 +19,21 @@ export const CSP = [
 ].join('; ');
 
 /**
- * @param {{ title: string, body: string, user?: boolean, push?: boolean }} p
+ * @param {{ title: string, body: string, lang: string, user?: boolean, push?: boolean }} p
  */
-export function page({ title, body, user = false, push = false }) {
-  const nav = user
-    ? `<nav><a href="/">Postify</a><form method="post" action="/logout"><button type="submit">Log out</button></form></nav>`
-    : `<nav><a href="/">Postify</a></nav>`;
+export function page({ title, body, lang, user = false, push = false }) {
+  const langLinks = LANGS.filter((l) => l !== lang)
+    .map((l) => `<a href="/lang/${l}">${l === 'fi' ? 'Suomi' : 'English'}</a>`)
+    .join(' ');
+  const logout = user ? `<form method="post" action="/logout"><button type="submit">${esc(t(lang, 'signOut'))}</button></form>` : '';
+  const nav = `<nav><a href="/">${esc(t(lang, 'appName'))}</a><span class="right">${langLinks}${logout}</span></nav>`;
   return `<!doctype html>
-<html lang="en">
+<html lang="${esc(lang)}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>${esc(title)} · Postify</title>
+<title>${esc(title)} · ${esc(t(lang, 'appName'))}</title>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
