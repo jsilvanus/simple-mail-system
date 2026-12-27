@@ -210,7 +210,9 @@ test('without a groups claim the userinfo answer for the same subject is used', 
 test('protected resource metadata and the 401 header, under a base path', async () => {
   const t = await setup({ base: '/post' });
   try {
-    const res = await t.post(null, 'tools/list');
+    // Anonymous tools/list is allowed (names and schemas only); anything that reads mail still gets the challenge.
+    assert.equal((await t.post(null, 'tools/list')).status, 200);
+    const res = await t.post(null, 'tools/call');
     assert.equal(res.status, 401);
     assert.equal(res.headers.get('www-authenticate'), 'Bearer resource_metadata="http://localhost/post/.well-known/oauth-protected-resource/mcp"');
     for (const path of ['/post/.well-known/oauth-protected-resource/mcp', '/.well-known/oauth-protected-resource/post/mcp']) {
