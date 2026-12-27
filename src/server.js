@@ -10,6 +10,9 @@ import { prepareOidc } from './web.js';
 import { createObjectStore } from './objectstore.js';
 
 const cfg = loadConfig();
+// Tokens with view "full" show names, addresses and message text: one warning line at startup, ids only.
+const fullViewTokens = cfg.mcpTokens.filter((t) => t.view === 'full').map((t) => t.id);
+if (fullViewTokens.length > 0) stdoutAudit({ at: new Date().toISOString(), event: 'warning', name: 'mcp_full_view', tokenIds: fullViewTokens });
 const store = cfg.store === 'memory' ? new MemoryStore() : new PgStore({ connectionString: cfg.databaseUrl });
 if (cfg.store === 'postgres') await store.ensureSchema();
 

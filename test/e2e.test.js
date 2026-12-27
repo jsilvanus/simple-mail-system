@@ -51,14 +51,20 @@ test('e2e: inbound mail is stored, quarantined when spammy, and readable only wi
     assert.equal((await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, null)).status, 401);
 
     const list = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_messages', arguments: {} } }, 'tok-scoped');
-    const items = JSON.parse((await list.json()).result.content[0].text).items;
-    assert.equal(items.length, 1);
-    const id = items[0].id;
+    const listRaw = await list.text();
+    const items = JSON.parse(listRaw).result.content[0].text;
+    const listed = JSON.parse(items).items;
+    assert.equal(listed.length, 1);
+    const id = listed[0].id;
 
     const get = await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_message', arguments: { id } } }, 'tok-scoped');
     const body = JSON.parse((await get.json()).result.content[0].text);
-    assert.equal(body.body, 'Tervetuloa');
+    // A reference-view token gets no body: its size and a link to the web app instead.
+    assert.equal(body.body, undefined);
+    assert.equal(body.bodyHidden, true);
+    assert.equal(body.bodyBytes, Buffer.byteLength('Tervetuloa'));
     assert.match(body.notice, /UNTRUSTED/);
+    assert.equal(listRaw.includes('pekka@example.org'), false, 'no sender address in the list');
 
     const spam = [...store.messages.values()].find((m) => m.providerId === 'spam-1');
     const hidden = await mcp({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_message', arguments: { id: spam.id } } }, 'tok-scoped');

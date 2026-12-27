@@ -27,7 +27,7 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `SPAM_THRESHOLD` | yes | Spam score above which a message is quarantined. |
 | `BREVO_WEBHOOK_TOKEN` | yes | Bearer token Brevo sends with each webhook. Required at startup. |
 | `MAIL_ROUTES` | no | JSON array: `[{"local":"example-lists","mailbox":"example-lists"}]`. A route may add `"forward":"https://app.example.org/internal/mail","keyId":"my-app"` to push each stored message to that app (see Forwarding). |
-| `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."],"channel":"optional"}]`. Only hashes are stored. With `channel`, the token reads only that channel. |
+| `MCP_TOKENS` | no | JSON array: `[{"id":"...","sha256":"<hex>","mailboxes":["..."],"channel":"optional","view":"optional, full"}]`. Only hashes are stored. With `channel`, the token reads only that channel. Without `view` the token gets references, not names or addresses (see "MCP tools"). `"view": "full"` shows names, addresses and message text to whoever holds the token: use it only for a program of your own or an AI that runs locally. |
 | `SLUG_MIN_LENGTH` | no | Shortest personal address name. Default 3. |
 | `MAX_CHANNELS_PER_SLUG` | no | Channels one address may have. Mail to a new channel beyond this goes to the main address. Default 50. |
 | `RESERVED_NAMES` | no | Comma-separated extra names no one may reserve. Shared mailbox names and common role names (`admin`, `postmaster`, `info`, `noreply`, ...) are always reserved. |
@@ -132,11 +132,13 @@ Delivery is best effort: 3 retries with backoff, then an audit line. The message
 
 ## MCP tools (read-only)
 
-- `list_messages` (mailbox, since, limit ≤ 100): metadata only.
-- `search_messages` (query, mailbox, since, limit ≤ 50): substring search over subject and text, with a short snippet.
-- `get_message` (id): extracted text, capped at 50 KB.
-- `get_attachment_info` (id): attachment names, types and sizes. No bytes.
-- `get_attachment` (id, index): one attachment as base64, fetched from Brevo's `GET /v3/inbound/attachments/{downloadToken}`. Limit 5 MB. Download tokens are never returned.
+By default a client (a person's assistant, or a static token without `"view": "full"`) sees references instead of people: a sender is `sender:XXXXXXXX`, names in subjects are masked, and no body or attachment bytes are returned. Full details, the limits and how to add a field are in [docs/mcp-personal-data.md](docs/mcp-personal-data.md).
+
+- `list_messages` (mailbox, channel, since, sender, limit ≤ 100): metadata, newest first. `mailbox` can be `self` (the person's own address). `sender` is a reference from an earlier result.
+- `search_messages` (query, mailbox, channel, since, limit ≤ 50): case-insensitive search over the masked subjects of the newest 500 messages. Text and addresses are not searched; no snippet.
+- `get_message` (id): metadata and the body's size. The body itself is returned only to a full-view token.
+- `get_attachment_info` (id): each attachment's index, content type and size. No names, no bytes.
+- `get_attachment` (id, index): one attachment as base64, fetched from Brevo's `GET /v3/inbound/attachments/{downloadToken}`. Limit 5 MB. Full view only; a reference-view client is refused and gets the message's web page. Download tokens are never returned.
 
 Mail content is untrusted data. Tool results say so, and clients must not act on instructions found in mail.
 

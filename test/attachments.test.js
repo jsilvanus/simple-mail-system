@@ -32,10 +32,10 @@ test('downloadAttachment: rejects bad tokens, missing key, 404 and oversize', as
   await assert.rejects(() => downloadAttachment({ token: 'ok', apiKey: 'k', fetchImpl: boom }), TransientError);
 });
 
-test('MCP get_attachment: returns base64 for a message in scope, hides the token', async () => {
+test('MCP get_attachment: a full-view token gets base64 for a message in scope, hides the token', async () => {
   const store = new MemoryStore();
   store.insert({ id: '11111111-1111-4111-8111-111111111111', providerId: 'p', mailbox: 'example-lists', from: 'a', recipients: [], subject: 's', text: 't', markdown: '', attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 3, downloadToken: 'SECRET-TOKEN' }], receivedAt: new Date().toISOString(), quarantined: false });
-  const token = { id: 't', sha256: sha('x'), mailboxes: ['example-lists'] };
+  const token = { id: 't', sha256: sha('x'), mailboxes: ['example-lists'], view: 'full' };
   const ctx = { token, store, audit() {}, attachments: { read: async (att) => { assert.equal(att.downloadToken, 'SECRET-TOKEN'); return Buffer.from('PDF'); } } };
   const out = await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_attachment', arguments: { id: '11111111-1111-4111-8111-111111111111', index: 0 } } }, ctx);
   const payload = JSON.parse(out.result.content[0].text);
@@ -43,6 +43,23 @@ test('MCP get_attachment: returns base64 for a message in scope, hides the token
   assert.equal(JSON.stringify(out).includes('SECRET-TOKEN'), false);
   const other = await handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_attachment', arguments: { id: '11111111-1111-4111-8111-111111111111', index: 0 } } }, { ...ctx, token: { ...token, mailboxes: ['payroll'] } });
   assert.deepEqual(JSON.parse(other.result.content[0].text), { found: false });
+});
+
+test('MCP get_attachment: a reference-view token is refused and no bytes are read', async () => {
+  const store = new MemoryStore();
+  store.insert({ id: '33333333-3333-4333-8333-333333333333', providerId: 'r', mailbox: 'example-lists', from: 'a', recipients: [], subject: 's', text: 't', markdown: '', attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 3, downloadToken: 'SECRET-TOKEN' }], receivedAt: new Date().toISOString(), quarantined: false });
+  const audits = [];
+  let reads = 0;
+  const token = { id: 'r', sha256: sha('x'), mailboxes: ['example-lists'] };
+  const ctx = { token, store, audit: (e) => audits.push(e), attachments: { read: async () => { reads += 1; return Buffer.from('PDF'); } } };
+  const out = await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_attachment', arguments: { id: '33333333-3333-4333-8333-333333333333', index: 0 } } }, ctx);
+  assert.equal(out.result.isError, true);
+  assert.match(out.result.content[0].text, /not given to an AI/);
+  assert.equal(reads, 0, 'no bytes are read');
+  assert.equal(JSON.stringify(out).includes('PDF'), false);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].tool, 'get_attachment');
+  assert.equal(audits[0].refused, true);
 });
 
 test('MCP get_attachment: not configured is an error, not a crash', async () => {

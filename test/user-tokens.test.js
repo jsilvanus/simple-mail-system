@@ -107,12 +107,15 @@ test('get and attachments are limited to the person\'s own mailboxes', async () 
     for (const mid of [SHARED, OWN, NORTH_OWN]) {
       assert.equal((await t.call(tok, 'get_message', { id: mid })).id, mid);
       assert.equal((await t.call(tok, 'get_attachment_info', { id: mid })).attachments.length, 1);
-      assert.equal((await t.call(tok, 'get_attachment', { id: mid, index: 0 })).contentBase64, Buffer.from('hi').toString('base64'));
+      // Attachment bytes are never given to a person's reference view: refused, nothing read.
+      const got = (await t.post(tok, 'tools/call', { name: 'get_attachment', arguments: { id: mid, index: 0 } }).then((r) => r.json())).result;
+      assert.equal(got.isError, true);
+      assert.equal(JSON.stringify(got).includes(Buffer.from('hi').toString('base64')), false);
     }
     for (const mid of [OTHER_GROUP, OTHER_PERSON, NORTH_SAME, QUARANTINED]) {
       assert.deepEqual(await t.call(tok, 'get_message', { id: mid }), { found: false }, mid);
       assert.deepEqual(await t.call(tok, 'get_attachment_info', { id: mid }), { found: false }, mid);
-      assert.deepEqual(await t.call(tok, 'get_attachment', { id: mid, index: 0 }), { found: false }, mid);
+      assert.equal((await t.post(tok, 'tools/call', { name: 'get_attachment', arguments: { id: mid, index: 0 } }).then((r) => r.json())).result.isError, true, mid);
     }
   } finally {
     await t.close();
