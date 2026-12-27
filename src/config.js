@@ -95,6 +95,17 @@ export function appTokensConfig(env) {
   return { issuer: issuerRaw.replace(/\/$/, ''), audience, scope };
 }
 
+/**
+ * Whether people may sign in to /mcp with their own access token: the token settings are on, web
+ * sign-in is on with the same issuer (so subjects and groups mean the same), and the audience is
+ * the MCP resource URL.
+ */
+export function mcpUserSignIn(cfg) {
+  if (!cfg.web || !cfg.appTokens) return false;
+  if (cfg.appTokens.issuer !== cfg.oidcIssuer.replace(/\/$/, '')) return false;
+  return /^https?:\/\/[^\s"\\]+$/.test(cfg.appTokens.audience);
+}
+
 function required(env, name) {
   const value = env[name];
   if (!value || !value.trim()) throw new Error(`${name} is required`);

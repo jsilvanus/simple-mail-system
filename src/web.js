@@ -58,6 +58,38 @@ export function groupsFromClaims(claims, cfg) {
 }
 
 /**
+ * What a signed-in person may access, one entry per tenant they belong to. Used by web sign-in
+ * and by MCP sign-in, so both give the same person the same access. An empty list is no access.
+ */
+export function accessForClaims(claims, cfg) {
+  const defaultId = cfg.defaultTenantId ?? 'default';
+  const mailboxes = mailboxesForClaims(claims, cfg);
+  const groups = groupsFromClaims(claims, cfg);
+  const knownTenants = new Set(tenantsOf(cfg).map((x) => x.id));
+  // Tenant membership comes from the groups (TENANT_GROUP_PATTERN). Shared mailboxes from
+  // WEB_GROUP_MAILBOXES belong to the 'default' tenant.
+  const memberOf = new Set();
+  for (const g of groups) {
+    const m = cfg.tenantGroupPattern?.exec(g);
+    if (m && knownTenants.has(m[1])) memberOf.add(m[1]);
+  }
+  if (mailboxes.length > 0) memberOf.add(defaultId);
+  return [...memberOf].map((id) => ({
+    id,
+    mailboxes: id === defaultId ? mailboxes : [],
+    // Any member may reserve an address; SLUG_RESERVE_GROUP ('{tenant}' is replaced) restricts it.
+    canReserve: cfg.slugReserveGroup ? groups.includes(cfg.slugReserveGroup.replaceAll('{tenant}', id)) : true,
+    // Apps: the admins of a tenant (APP_ADMIN_GROUP, '{tenant}' is replaced).
+    appAdmin: cfg.appAdminGroup ? groups.includes(cfg.appAdminGroup.replaceAll('{tenant}', id)) : false,
+  }));
+}
+
+/** Mailboxes a person reads in one tenant: the shared ones of the entry plus their own address. */
+export async function readableMailboxes(entry, sub, tenant, store) {
+  return [...new Set([...(entry?.mailboxes ?? []), ...(await store.slugsOwnedBy(sub, tenant))])];
+}
+
+/**
  * @returns {Promise<boolean>} true when the request was handled here
  */
 export async function handleWeb(req, res, url, ctx) {
@@ -97,7 +129,7 @@ export async function handleWeb(req, res, url, ctx) {
   const current = tenants.find((x) => x.id === cookies.postify_tenant) ?? tenants[0] ?? null;
   const tid = current?.id ?? defaultId;
   const tenantRow = tenantsOf(cfg).find((x) => x.id === tid);
-  const allowedMailboxes = async () => [...new Set([...(current?.mailboxes ?? []), ...(await store.slugsOwnedBy(session.sub, tid))])];
+  const allowedMailboxes = () => readableMailboxes(current, session.sub, tid, store);
 
   if (req.method === 'GET' && url.pathname.startsWith('/static/')) {
     const name = url.pathname.slice('/static/'.length);
@@ -131,25 +163,7 @@ export async function handleWeb(req, res, url, ctx) {
     try {
       const tokens = await exchangeCode(web.meta, { code: url.searchParams.get('code'), verifier: tx.verifier, redirectUri: `${cfg.publicUrl}/callback`, clientId: cfg.oidcClientId, clientSecret: cfg.oidcClientSecret });
       const claims = await verifyIdToken(tokens.id_token, { issuer: cfg.oidcIssuer, clientId: cfg.oidcClientId, nonce: tx.nonce, jwks: web.jwks });
-      const mailboxes = mailboxesForClaims(claims, cfg);
-      const groups = groupsFromClaims(claims, cfg);
-      const knownTenants = new Set(tenantsOf(cfg).map((x) => x.id));
-      // Tenant membership comes from the groups (TENANT_GROUP_PATTERN). Shared mailboxes from
-      // WEB_GROUP_MAILBOXES belong to the 'default' tenant.
-      const memberOf = new Set();
-      for (const g of groups) {
-        const m = cfg.tenantGroupPattern?.exec(g);
-        if (m && knownTenants.has(m[1])) memberOf.add(m[1]);
-      }
-      if (mailboxes.length > 0) memberOf.add(defaultId);
-      const list = [...memberOf].map((id) => ({
-        id,
-        mailboxes: id === defaultId ? mailboxes : [],
-        // Any member may reserve an address; SLUG_RESERVE_GROUP ('{tenant}' is replaced) restricts it.
-        canReserve: cfg.slugReserveGroup ? groups.includes(cfg.slugReserveGroup.replaceAll('{tenant}', id)) : true,
-        // Apps: the admins of a tenant (APP_ADMIN_GROUP, '{tenant}' is replaced).
-        appAdmin: cfg.appAdminGroup ? groups.includes(cfg.appAdminGroup.replaceAll('{tenant}', id)) : false,
-      }));
+      const list = accessForClaims(claims, cfg);
       if (list.length === 0) {
         audit({ at: new Date().toISOString(), event: 'login_no_access' });
         return send(403, P({ title: t(lang, 'noAccessTitle'), lang, body: `<h1>${esc(t(lang, 'noAccessTitle'))}</h1><p>${esc(t(lang, 'noAccessBody'))}</p>` }), { 'set-cookie': clear });

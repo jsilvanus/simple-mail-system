@@ -11,6 +11,7 @@ export async function startFakeOidc({ clientId = 'postify-test', clientSecret = 
   const publicPem = await jose.exportSPKI(publicKey);
   const jwk = { ...(await jose.exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
   const codes = new Map();
+  const userinfo = { calls: 0, status: 200, claims: null };
   let base = '';
 
   const server = createServer(async (req, res) => {
@@ -20,9 +21,14 @@ export async function startFakeOidc({ clientId = 'postify-test', clientSecret = 
       res.end(JSON.stringify(obj));
     };
     if (url.pathname === '/.well-known/openid-configuration') {
-      return send(200, { issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, jwks_uri: `${base}/jwks` });
+      return send(200, { issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, jwks_uri: `${base}/jwks`, userinfo_endpoint: `${base}/userinfo` });
     }
     if (url.pathname === '/jwks') return send(200, { keys: [jwk] });
+    if (url.pathname === '/userinfo') {
+      userinfo.calls += 1;
+      if (userinfo.status !== 200 || !userinfo.claims) return send(userinfo.status === 200 ? 401 : userinfo.status, { error: 'invalid_token' });
+      return send(200, userinfo.claims);
+    }
     if (url.pathname === '/token' && req.method === 'POST') {
       let raw = '';
       for await (const c of req) raw += c;
@@ -51,6 +57,8 @@ export async function startFakeOidc({ clientId = 'postify-test', clientSecret = 
     issuer: base,
     clientId,
     clientSecret,
+    /** What /userinfo answers: set `claims` (null = 401) or `status`. */
+    userinfo,
     /** Returns an authorization code bound to the nonce and PKCE challenge from /login. */
     issue({ nonce, challenge, sub = 'user-1', groups = [] }) {
       const code = randomBytes(16).toString('base64url');

@@ -36,7 +36,7 @@ Brevo retries a webhook only on timeouts and HTTP 429. Any 5xx and any other 4xx
 | `TENANT_ATTACHMENT_QUOTA_BYTES` | no | Total stored attachment bytes per tenant. `0` (default) = unlimited. A `TENANTS` entry may set `attachmentQuotaBytes`. |
 | `APP_SECRET_KEY` | with apps | 32 bytes, base64. Encrypts each app's forward secret (AES-256-GCM). Generate with `openssl rand -base64 32`. Keep it out of the repo. |
 | `APP_ADMIN_GROUP` | no | Members of this group may manage the apps of a tenant (`/apps`). `{tenant}` is replaced by the tenant id. Unset = nobody. |
-| `APP_TOKEN_AUDIENCE` | no | Turns on access tokens from an identity provider for apps (see "Tokens from an identity provider"). The resource the token is issued for, recommended `<PUBLIC_URL>/mcp`. Must not be `OIDC_CLIENT_ID`. Unset = off. |
+| `APP_TOKEN_AUDIENCE` | no | Turns on access tokens from an identity provider for apps (see "Tokens from an identity provider") and, with web sign-in, for people (see "Signing in as a person"). The resource the token is issued for, recommended `<PUBLIC_URL>/mcp`. Must not be `OIDC_CLIENT_ID`. Unset = off. |
 | `APP_TOKEN_ISSUER` | with `APP_TOKEN_AUDIENCE` | Issuer of the app tokens. Default `OIDC_ISSUER`. Must be https (http only for localhost). |
 | `APP_TOKEN_SCOPE` | no | The scope an app token must carry, one scope with no spaces. Default `mail:read`. |
 | `S3_BUCKET` | no | Bucket for attachment copies. Unset = attachments are read from Brevo while it keeps them. |
@@ -111,6 +111,18 @@ curl -s https://postify.example.org/mcp \
 ```
 
 The app fetches a new token before the old one expires. Unlinking a client on `/apps` stops it at once. Disabling the client at the provider stops it when its last token expires. Postify finds the provider's keys on first use, not at startup: when the provider cannot be reached, `/mcp` answers 503 with `Retry-After: 10` and waits 10 s before trying again. The app keys and `MCP_TOKENS` keep working as before.
+
+### Signing in as a person
+
+A person can connect their own MCP client to `/mcp`. They read exactly what the web pages show them: the shared mailboxes of their groups (`WEB_GROUP_MAILBOXES`), their own address, and the same in every tenant they belong to. Someone who could not sign in to the web pages gets 403. `APP_ADMIN_GROUP` gives no extra mail access here, as in the web pages.
+
+It is on when all of these hold: web sign-in is configured, `APP_TOKEN_AUDIENCE` is set to the MCP URL (`<PUBLIC_URL>/mcp`), and `APP_TOKEN_ISSUER` is the same as `OIDC_ISSUER` (or unset). No new variables.
+
+The token must be a JWT access token (`typ` `at+jwt`, RS256 or ES256) with that issuer and audience, a `sub` different from `client_id`, no `act` claim, and `exp` and `iat` (not older than 8 hours, the length of a web session). `APP_TOKEN_SCOPE` applies to apps only.
+
+Groups are read from the `OIDC_GROUPS_CLAIM` claim of the access token. If the token has no such claim, Postify asks the provider's userinfo endpoint with the same token, on each request, and accepts the answer only for the same `sub`. A provider must do one of the two, or everyone gets 403 (some providers refuse resource-bound tokens at userinfo: then put the claim in the access token). The `sub` must be the same as in web sign-in.
+
+Clients find the provider through protected resource metadata (RFC 9728), at `<PUBLIC_URL>/.well-known/oauth-protected-resource/mcp` and, for the standard location, `https://<host>/.well-known/oauth-protected-resource<path>/mcp`. A 401 from `/mcp` names the first in `WWW-Authenticate`. When the app is served under a path, route the second to it too if your clients need it. The MCP client must be registered at the provider (or the provider must allow dynamic registration).
 
 ## Forwarding to apps
 

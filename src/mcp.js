@@ -133,12 +133,12 @@ async function callTool(params, ctx) {
   const name = params.name;
   const args = params.arguments ?? {};
   const { token, store, audit } = ctx;
-  const mailboxes = token.mailboxes;
-  // A token reads only its own tenant.
-  const tenant = token.tenant ?? 'default';
+  // A token reads only its own tenant. A signed-in person has one scope per tenant they belong to;
+  // every read is made inside one scope, so mailbox names never cross tenants.
+  const scopes = token.scopes ?? [{ tenant: token.tenant ?? 'default', mailboxes: token.mailboxes }];
   // An explicit mailbox outside the token's scope yields nothing, never an error that
   // reveals which mailboxes exist.
-  const scoped = (mailbox) => (mailbox === undefined || mailboxes.includes(mailbox) ? mailbox : '__none__');
+  const scoped = (mailbox) => (mailbox === undefined || scopes.some((s) => s.mailboxes.includes(mailbox)) ? mailbox : '__none__');
   const mailbox = typeof args.mailbox === 'string' ? scoped(args.mailbox) : undefined;
   if (args.mailbox !== undefined && typeof args.mailbox !== 'string') return text('mailbox must be a string', true);
   if (args.since !== undefined && (typeof args.since !== 'string' || Number.isNaN(Date.parse(args.since)))) {
@@ -154,23 +154,43 @@ async function callTool(params, ctx) {
 
   const record = (tool, extra = {}) => audit({ at: new Date().toISOString(), tokenId: token.id, tool, ...extra });
 
+  // One store query per scope that can match, merged newest first.
+  const query = async (method, q) => {
+    if (mailbox === '__none__') return [];
+    const found = [];
+    for (const { tenant, mailboxes } of scopes) {
+      if (mailbox !== undefined && !mailboxes.includes(mailbox)) continue;
+      found.push(...(await store[method]({ ...q, mailboxes, mailbox, channel, since, tenant })));
+    }
+    return found.sort((a, b) => (a.receivedAt < b.receivedAt ? 1 : -1)).slice(0, q.limit);
+  };
+  const getOne = async (id) => {
+    if (!UUID.test(id)) return null;
+    for (const { tenant, mailboxes } of scopes) {
+      const m = await store.get(id, mailboxes, tenant);
+      if (m) return scopedChannel === undefined || m.channel === scopedChannel ? m : null;
+    }
+    return null;
+  };
+  // With several tenants, say which one a message is in.
+  const describe = (m) => (scopes.length > 1 ? { ...summary(m), tenant: m.tenant } : summary(m));
+
   if (name === 'list_messages') {
-    const items = mailbox === '__none__' ? [] : await store.list({ mailboxes, mailbox, channel, since, limit: limitOf(100, 20), tenant });
+    const items = await query('list', { limit: limitOf(100, 20) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
-    return text(JSON.stringify({ notice: UNTRUSTED, items: items.map(summary) }));
+    return text(JSON.stringify({ notice: UNTRUSTED, items: items.map(describe) }));
   }
   if (name === 'search_messages') {
     if (typeof args.query !== 'string' || !args.query) return text('query is required', true);
-    const items = mailbox === '__none__' ? [] : await store.search({ query: args.query.slice(0, 200), mailboxes, mailbox, channel, since, limit: limitOf(50, 10), tenant });
+    const items = await query('search', { query: args.query.slice(0, 200), limit: limitOf(50, 10) });
     record(name, { mailbox: mailbox ?? null, ids: items.map((m) => m.id) });
-    return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...summary(m), snippet: snippet(m.text || m.markdown) })) }));
+    return text(JSON.stringify({ notice: UNTRUSTED, items: items.map((m) => ({ ...describe(m), snippet: snippet(m.text || m.markdown) })) }));
   }
   if (name === 'get_attachment') {
     if (typeof args.id !== 'string' || !Number.isInteger(args.index) || args.index < 0) {
       return text('id and a non-negative integer index are required', true);
     }
-    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes, tenant) : null;
-    const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
+    const m = await getOne(args.id);
     record(name, { ids: m ? [m.id] : [] });
     const att = m?.attachments?.[args.index];
     if (!att) return text(JSON.stringify({ found: false }));
@@ -187,8 +207,7 @@ async function callTool(params, ctx) {
   }
   if (name === 'get_message' || name === 'get_attachment_info') {
     if (typeof args.id !== 'string') return text('id is required', true);
-    const found = UUID.test(args.id) ? await store.get(args.id, mailboxes, tenant) : null;
-    const m = found && (scopedChannel === undefined || found.channel === scopedChannel) ? found : null;
+    const m = await getOne(args.id);
     record(name, { ids: m ? [m.id] : [] });
     if (!m) return text(JSON.stringify({ found: false }));
     if (name === 'get_attachment_info') {
@@ -198,7 +217,7 @@ async function callTool(params, ctx) {
     const bytes = Buffer.from(body, 'utf8');
     const truncated = bytes.length > TEXT_CAP;
     const shown = truncated ? bytes.subarray(0, TEXT_CAP).toString('utf8') : body;
-    return text(JSON.stringify({ notice: UNTRUSTED, ...summary(m), truncated, body: shown }));
+    return text(JSON.stringify({ notice: UNTRUSTED, ...describe(m), truncated, body: shown }));
   }
   return text(`unknown tool: ${name}`, true);
 }
