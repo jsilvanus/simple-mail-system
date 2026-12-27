@@ -9,9 +9,11 @@ import { resolveTargets } from './routing.js';
 import { authenticate, handleRpc } from './mcp.js';
 import { forwardMessage } from './forward.js';
 import { downloadAttachment, copyAttachment, readAttachment } from './attachments.js';
-import { handleWeb } from './web.js';
+import { accessForClaims, handleWeb, readableMailboxes } from './web.js';
+import { mcpUserSignIn } from './config.js';
+import { SCOPE } from './oidc.js';
 import { decryptSecret, hashAppKey, secretKeyOf } from './apps.js';
-import { AppTokenError, createAppTokenVerifier } from './app-tokens.js';
+import { AppTokenError, createAppTokenVerifier, isUserToken } from './app-tokens.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_JSON = 16 * 1024;
@@ -46,12 +48,36 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
     const k = await store.appKeyFind(hashAppKey(m[1]));
     return k ? { id: `app:${k.slug}`, tenant: k.tenant, mailboxes: [k.slug], channel: undefined } : null;
   };
+  const users = mcpUserSignIn(cfg);
+  // A person signed in with their own access token reads what the web pages show them: the same
+  // group mapping, plus their own address, per tenant. Groups come from the token, else userinfo.
+  const userToken = async (jwt) => {
+    const refuse = (reason) => {
+      audit({ at: new Date().toISOString(), event: 'user_token', result: 'refused', reason });
+      return { refused: reason };
+    };
+    let access;
+    let sub;
+    try {
+      let claims = await appTokenVerifier.verifyUser(jwt);
+      sub = claims.sub;
+      if (claims[cfg.oidcGroupsClaim] === undefined) claims = (await appTokenVerifier.userInfo(jwt, sub)) ?? {};
+      access = accessForClaims(claims, cfg);
+    } catch (err) {
+      return refuse(err instanceof AppTokenError && err.reason === 'unavailable' ? 'unavailable' : 'invalid');
+    }
+    if (access.length === 0) return refuse('no_access');
+    const scopes = [];
+    for (const entry of access) scopes.push({ tenant: entry.id, mailboxes: await readableMailboxes(entry, sub, entry.id, store) });
+    return { token: { id: `user:${sub}`, scopes, channel: undefined } };
+  };
   // An app's client (identity provider, client credentials) reads only the app's mail, like an app key.
   // The link is looked up on each request, so an unlink takes effect at once. Only a JWT-shaped bearer is tried.
   const appClientToken = async (header) => {
     if (!appTokenVerifier) return null;
     const m = /^Bearer (\S+)$/.exec(typeof header === 'string' ? header : '');
     if (!m || m[1].length > MAX_JWT_LENGTH || !JWT_SHAPE.test(m[1])) return null;
+    if (users && isUserToken(m[1])) return userToken(m[1]);
     let clientId;
     try {
       ({ clientId } = await appTokenVerifier.verify(m[1]));
@@ -174,10 +200,25 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
   };
 
   const base = cfg.basePath || '';
+  // RFC 9728 protected resource metadata, so MCP clients can find the issuer. The standard place is
+  // at the host root with the resource's path appended; the copy under the app's own path (the one
+  // named in WWW-Authenticate) is reachable when a proxy only passes that path on.
+  const metadataPaths = users
+    ? new Set([`/.well-known/oauth-protected-resource${base}/mcp`, `${base}/.well-known/oauth-protected-resource/mcp`])
+    : new Set();
+  const challenge = users ? `Bearer resource_metadata="${cfg.publicUrl}/.well-known/oauth-protected-resource/mcp"` : 'Bearer';
   return createServer(async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/healthz') {
         return send(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && metadataPaths.has(req.url)) {
+        return send(res, 200, {
+          resource: cfg.appTokens.audience,
+          authorization_servers: [cfg.appTokens.issuer],
+          scopes_supported: SCOPE.split(' '),
+          bearer_methods_supported: ['header'],
+        });
       }
       if (base) {
         // The app lives under PUBLIC_URL's path (e.g. /postify). Anything outside it is 404.
@@ -214,9 +255,10 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         if (!token) {
           const client = await appClientToken(req.headers.authorization);
           if (client?.refused === 'unavailable') return send(res, 503, { error: 'temporarily unavailable' }, { 'Retry-After': '10' });
+          if (client?.refused === 'no_access') return send(res, 403, { error: 'forbidden' });
           token = client?.token ?? null;
         }
-        if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+        if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': challenge });
         const raw = await readBody(req);
         if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });
         let body;
