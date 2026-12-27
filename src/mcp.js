@@ -25,6 +25,17 @@ export function authenticate(header, tokens) {
   return null;
 }
 
+// Methods that a request without any Authorization header may use. They reveal only the protocol
+// and the tool names, descriptions and schemas, never mail, mailbox or tenant names.
+export const ANONYMOUS_METHODS = new Set(['server/discover', 'initialize', 'notifications/initialized', 'ping', 'tools/list']);
+
+/** True only when every message of the request (or batch) is in ANONYMOUS_METHODS. */
+export function isAnonymousRequest(body) {
+  const list = Array.isArray(body) ? body : [body];
+  if (list.length === 0 || list.length > MAX_BATCH) return false;
+  return list.every((m) => m !== null && typeof m === 'object' && m.jsonrpc === '2.0' && typeof m.method === 'string' && ANONYMOUS_METHODS.has(m.method));
+}
+
 const TOOLS = [
   {
     name: 'list_messages',

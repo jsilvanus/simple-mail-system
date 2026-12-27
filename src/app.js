@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { checkBearer, handleWebhook } from './brevo.js';
 import { normalizeItem } from './normalize.js';
 import { resolveTargets } from './routing.js';
-import { authenticate, handleRpc } from './mcp.js';
+import { authenticate, handleRpc, isAnonymousRequest } from './mcp.js';
 import { forwardMessage } from './forward.js';
 import { downloadAttachment, copyAttachment, readAttachment } from './attachments.js';
 import { accessForClaims, handleWeb, readableMailboxes } from './web.js';
@@ -251,23 +251,34 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (req.url === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
-        let token = authenticate(req.headers.authorization, cfg.mcpTokens) ?? (await appKeyToken(req.headers.authorization));
-        if (!token) {
-          const client = await appClientToken(req.headers.authorization);
-          if (client?.refused === 'unavailable') return send(res, 503, { error: 'temporarily unavailable' }, { 'Retry-After': '10' });
-          if (client?.refused === 'no_access') return send(res, 403, { error: 'forbidden' });
-          token = client?.token ?? null;
+        // A request with no Authorization header at all may use only the anonymous methods (see
+        // mcp.js); anything else, and any request that sends a header, needs a valid token as before.
+        const anonymous = req.headers.authorization === undefined;
+        let token = null;
+        if (!anonymous) {
+          token = authenticate(req.headers.authorization, cfg.mcpTokens) ?? (await appKeyToken(req.headers.authorization));
+          if (!token) {
+            const client = await appClientToken(req.headers.authorization);
+            if (client?.refused === 'unavailable') return send(res, 503, { error: 'temporarily unavailable' }, { 'Retry-After': '10' });
+            if (client?.refused === 'no_access') return send(res, 403, { error: 'forbidden' });
+            token = client?.token ?? null;
+          }
+          if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': challenge });
         }
-        if (!token) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': challenge });
         const raw = await readBody(req);
         if (raw === null) return send(res, 413, { error: 'body too large' }, { Connection: 'close' });
         let body;
         try {
           body = JSON.parse(raw);
         } catch {
+          if (anonymous) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': challenge });
           return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         }
-        const out = await handleRpc(body, { token, store, audit, attachments: attachmentReader });
+        if (anonymous && !isAnonymousRequest(body)) return send(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': challenge });
+        // An anonymous request has no token: it never reaches the store or the audit log.
+        const out = anonymous
+          ? await handleRpc(body, { token: null, store: null, audit: () => {} })
+          : await handleRpc(body, { token, store, audit, attachments: attachmentReader });
         if (out === null || (Array.isArray(out) && out.length === 0)) {
           res.writeHead(202);
           return res.end();
