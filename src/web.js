@@ -18,6 +18,7 @@ import { authorizationUrl, discover, exchangeCode, pkcePair, randomToken, verify
 import { CSP, esc, page } from './html.js';
 import { LANGS, langFrom, t } from './i18n.js';
 import { slugProblem, tenantsOf, validChannel } from './routing.js';
+import { parseSenderRef } from './mcp-privacy.js';
 
 const SESSION_TTL = 8 * 60 * 60;
 const ERRORS = {
@@ -93,7 +94,7 @@ export async function readableMailboxes(entry, sub, tenant, store) {
  * @returns {Promise<boolean>} true when the request was handled here
  */
 export async function handleWeb(req, res, url, ctx) {
-  const { cfg, store, web, notifier, readJson, readForm, audit, attachments, appKey } = ctx;
+  const { cfg, store, web, notifier, readJson, readForm, audit, attachments, appKey, references, showRefs } = ctx;
   // Internal links and redirects carry PUBLIC_URL's path (e.g. /postify); the app sees paths without it.
   const base = cfg.basePath || '';
   const at = (p) => base + p;
@@ -130,6 +131,9 @@ export async function handleWeb(req, res, url, ctx) {
   const tid = current?.id ?? defaultId;
   const tenantRow = tenantsOf(cfg).find((x) => x.id === tid);
   const allowedMailboxes = () => readableMailboxes(current, session.sub, tid, store);
+  // The reference the signed-in person's AI assistant uses for a sender (same tenant and viewer as /mcp).
+  // Only when MCP sign-in is on; otherwise there is no reference to show.
+  const refOf = (m) => (showRefs && session ? references.sender(tid, session.sub, m.from) : null);
 
   if (req.method === 'GET' && url.pathname.startsWith('/static/')) {
     const name = url.pathname.slice('/static/'.length);
@@ -383,9 +387,17 @@ ${noticeHtml}${keyHtml}${items.join('\n')}
     // channel: absent = all; "" = inbox only; a name = that channel; an invalid name shows nothing.
     const chParam = url.searchParams.get('channel');
     const channel = chParam === null ? undefined : chParam === '' ? '' : validChannel(chParam) ? chParam : '__none__';
-    const items = q
-      ? await store.search({ query: q, mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid })
-      : await store.list({ mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid });
+    // A pasted sender reference (sender:XXXXXXXX) lists that sender's messages among the newest 500.
+    let items;
+    if (showRefs && /^sender:/i.test(q.trim())) {
+      const wanted = parseSenderRef(q);
+      const recent = wanted === null ? [] : await store.list({ mailboxes: [name], mailbox: name, channel, limit: 500, tenant: tid });
+      items = recent.filter((m) => refOf(m) === wanted).slice(0, 100);
+    } else {
+      items = q
+        ? await store.search({ query: q, mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid })
+        : await store.list({ mailboxes: [name], mailbox: name, channel, limit: 100, tenant: tid });
+    }
     const isOwner = (await store.slugOwner(name, tid)) === session.sub;
     let channelBox = '';
     if (isOwner) {
@@ -404,11 +416,12 @@ ${noticeHtml}${keyHtml}${items.join('\n')}
       }
       channelBox = `<nav class="channels" aria-label="${esc(t(lang, 'channelsTitle'))}"><h2>${esc(t(lang, 'channelsTitle'))}</h2><p>${links.join(' ')}</p>${controls}</nav>`;
     }
-    const rows = items.map((m) => `<tr><td><a href="${at('/message/' + esc(m.id))}">${esc(m.subject || t(lang, 'noSubject'))}</a></td><td>${esc(m.from)}</td><td>${esc(m.receivedAt.slice(0, 16).replace('T', ' '))}</td></tr>`).join('');
+    const refHead = showRefs ? `<th>${esc(t(lang, 'aiReference'))}</th>` : '';
+    const rows = items.map((m) => `<tr><td><a href="${at('/message/' + esc(m.id))}">${esc(m.subject || t(lang, 'noSubject'))}</a></td><td>${esc(m.from)}</td><td>${esc(m.receivedAt.slice(0, 16).replace('T', ' '))}</td>${showRefs ? `<td><code class="muted">${esc(refOf(m) ?? '')}</code></td>` : ''}</tr>`).join('');
     const body = `<h1>${esc(name)}${isOwner ? ` <span class="muted">${esc(name)}@${esc(tenantRow?.domain ?? cfg.domain)}</span>` : ''}</h1>
 ${channelBox}
 <form method="get" action="${at('/mailbox/' + encodeURIComponent(name))}" class="search"><input type="search" name="q" value="${esc(q)}" placeholder="${esc(t(lang, 'searchPlaceholder'))}" maxlength="200"><button type="submit">${esc(t(lang, 'search'))}</button></form>
-<table><thead><tr><th>${esc(t(lang, 'subject'))}</th><th>${esc(t(lang, 'from'))}</th><th>${esc(t(lang, 'received'))}</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="muted">${esc(t(lang, 'noMessages'))}</td></tr>`}</tbody></table>
+<table><thead><tr><th>${esc(t(lang, 'subject'))}</th><th>${esc(t(lang, 'from'))}</th><th>${esc(t(lang, 'received'))}</th>${refHead}</tr></thead><tbody>${rows || `<tr><td colspan="${showRefs ? 4 : 3}" class="muted">${esc(t(lang, 'noMessages'))}</td></tr>`}</tbody></table>
 <p><a href="${at('/')}">${esc(t(lang, 'allMailboxes'))}</a></p>`;
     return send(200, P({ title: name, lang, user: true, body }));
   }
@@ -447,7 +460,7 @@ ${channelBox}
       : '';
     const body = `<article>
 <h1>${esc(m.subject || t(lang, 'noSubject'))}</h1>
-<dl><dt>${esc(t(lang, 'from'))}</dt><dd>${esc(m.from)}</dd><dt>${esc(t(lang, 'to'))}</dt><dd>${esc(m.recipients.join(', '))}</dd><dt>${esc(t(lang, 'received'))}</dt><dd>${esc(m.receivedAt.replace('T', ' ').slice(0, 19))}</dd></dl>
+<dl><dt>${esc(t(lang, 'from'))}</dt><dd>${esc(m.from)}</dd>${refOf(m) ? `<dt>${esc(t(lang, 'aiReference'))}</dt><dd><code class="muted">${esc(refOf(m))}</code></dd>` : ''}<dt>${esc(t(lang, 'to'))}</dt><dd>${esc(m.recipients.join(', '))}</dd><dt>${esc(t(lang, 'received'))}</dt><dd>${esc(m.receivedAt.replace('T', ' ').slice(0, 19))}</dd></dl>
 ${atts}
 <pre class="body">${esc(text)}</pre>
 </article>

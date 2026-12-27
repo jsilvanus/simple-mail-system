@@ -205,8 +205,10 @@ export function withSecrets(routes, env) {
 }
 
 /**
- * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."], "channel": "optional", "tenant": "optional, default" }.
+ * MCP_TOKENS: JSON array of { "id": "...", "sha256": "<hex of token>", "mailboxes": ["..."], "channel": "optional", "tenant": "optional, default", "view": "optional, full" }.
  * With "channel", the token reads only that channel of its mailboxes.
+ * Without "view", or by default, the token gets the reference view (no names, addresses or body; see
+ * docs/mcp-personal-data.md). "view": "full" shows names, addresses and message text to whoever holds the token.
  * Only hashes are configured; the raw token is given to the client once, outside this service.
  * @param {string} raw
  */
@@ -223,7 +225,10 @@ export function parseTokens(raw) {
     if (t.tenant !== undefined && (typeof t.tenant !== 'string' || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(t.tenant))) {
       throw new Error('MCP_TOKENS "tenant" must be a tenant id');
     }
-    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String), channel: t.channel, tenant: t.tenant };
+    if (t.view !== undefined && t.view !== 'full') {
+      throw new Error('MCP_TOKENS "view" must be "full" or left out');
+    }
+    return { id: t.id, sha256: t.sha256.toLowerCase(), mailboxes: t.mailboxes.map(String), channel: t.channel, tenant: t.tenant, view: t.view === 'full' ? 'full' : 'refs' };
   });
 }
 

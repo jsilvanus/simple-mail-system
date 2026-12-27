@@ -2,7 +2,7 @@
 // Uses node:http only, so there are no runtime dependencies.
 
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { checkBearer, handleWebhook } from './brevo.js';
 import { normalizeItem } from './normalize.js';
 import { resolveTargets } from './routing.js';
@@ -14,6 +14,7 @@ import { mcpUserSignIn } from './config.js';
 import { SCOPE } from './oidc.js';
 import { decryptSecret, hashAppKey, secretKeyOf } from './apps.js';
 import { AppTokenError, createAppTokenVerifier, isUserToken } from './app-tokens.js';
+import { createReferences } from './mcp-privacy.js';
 
 const MAX_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_JSON = 16 * 1024;
@@ -32,6 +33,9 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
   const fetchAttachment = cfg.brevoApiKey ? (token) => attachmentFetch({ token, apiKey: cfg.brevoApiKey, maxBytes: cfg.maxAttachmentBytes }) : null;
   const attachmentReader = { read: (att) => readAttachment({ att, objects, fetchAttachment }) };
   const appKey = secretKeyOf(cfg.appSecretKey);
+  // Sender references (see mcp-privacy.js): keyed from the server secret, or a random key per process
+  // when there is none (then references change on restart).
+  const references = createReferences(cfg.sessionSecret || randomBytes(32));
   // An app's mail goes to the app, signed with the app's own secret. The channel is in the message;
   // what a channel means is up to the app. Personal slugs without an app return null here.
   const forwardToApp = async (slug, tenantId, copy) => {
@@ -46,7 +50,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
     const m = /^Bearer (pa_[A-Za-z0-9_-]{20,})$/.exec(typeof header === 'string' ? header : '');
     if (!m) return null;
     const k = await store.appKeyFind(hashAppKey(m[1]));
-    return k ? { id: `app:${k.slug}`, tenant: k.tenant, mailboxes: [k.slug], channel: undefined } : null;
+    return k ? { id: `app:${k.slug}`, tenant: k.tenant, mailboxes: [k.slug], channel: undefined, view: 'full' } : null;
   };
   const users = mcpUserSignIn(cfg);
   // A person signed in with their own access token reads what the web pages show them: the same
@@ -67,9 +71,13 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       return refuse(err instanceof AppTokenError && err.reason === 'unavailable' ? 'unavailable' : 'invalid');
     }
     if (access.length === 0) return refuse('no_access');
+    // Reference view: the person's own address is listed apart, so 'self' can name it.
     const scopes = [];
-    for (const entry of access) scopes.push({ tenant: entry.id, mailboxes: await readableMailboxes(entry, sub, entry.id, store) });
-    return { token: { id: `user:${sub}`, scopes, channel: undefined } };
+    for (const entry of access) {
+      const own = await store.slugsOwnedBy(sub, entry.id);
+      scopes.push({ tenant: entry.id, mailboxes: await readableMailboxes(entry, sub, entry.id, store), own });
+    }
+    return { token: { id: `user:${sub}`, view: 'refs', viewer: sub, scopes, channel: undefined } };
   };
   // An app's client (identity provider, client credentials) reads only the app's mail, like an app key.
   // The link is looked up on each request, so an unlink takes effect at once. Only a JWT-shaped bearer is tried.
@@ -91,7 +99,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       audit({ at: new Date().toISOString(), event: 'app_token', result: 'refused', reason: 'unlinked', clientId });
       return { refused: 'unlinked' };
     }
-    return { token: { id: `client:${clientId}`, tenant: link.tenant, mailboxes: [link.slug], channel: undefined } };
+    return { token: { id: `client:${clientId}`, tenant: link.tenant, mailboxes: [link.slug], channel: undefined, view: 'full' } };
   };
   // With object storage, each attachment of a visible copy is queued for copying (state 'pending').
   // Quarantined copies are never shown, so they are not copied.
@@ -231,7 +239,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
       }
       if (cfg.web && web) {
         const url = new URL(req.url, 'http://localhost');
-        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit, attachments: attachmentReader, appKey })) return;
+        if (await handleWeb(req, res, url, { cfg, store, web, notifier, readJson, readForm, audit, attachments: attachmentReader, appKey, references, showRefs: users })) return;
       }
       if (req.url === '/brevo/inbound') {
         if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -278,7 +286,7 @@ export function createApp({ cfg, store, audit = stdoutAudit, forward = forwardMe
         // An anonymous request has no token: it never reaches the store or the audit log.
         const out = anonymous
           ? await handleRpc(body, { token: null, store: null, audit: () => {} })
-          : await handleRpc(body, { token, store, audit, attachments: attachmentReader });
+          : await handleRpc(body, { token, store, audit, attachments: attachmentReader, references, webUrl: cfg.web ? cfg.publicUrl : '' });
         if (out === null || (Array.isArray(out) && out.length === 0)) {
           res.writeHead(202);
           return res.end();
